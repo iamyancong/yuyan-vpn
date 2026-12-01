@@ -162,7 +162,6 @@ export function useVpnDashboard() {
       await invoke('connect_fortinet', {
         password: pwd,
       });
-      message.info('正在连接北京服务器 VPN...');
     } catch (err: any) {
       appendLog('fortinet', `北京服务器 VPN 启动失败：${err?.toString() || '未知错误'}`);
       message.error(`Fortinet 启动失败: ${err}`);
@@ -192,7 +191,6 @@ export function useVpnDashboard() {
       await invoke('connect_atrust', {
         password: pwd,
       });
-      message.info('正在连接长沙服务器 VPN...');
     } catch (err: any) {
       appendLog('atrust', `长沙服务器 VPN 启动失败：${err?.toString() || '未知错误'}`);
       message.error(`aTrust 启动失败: ${err}`);
