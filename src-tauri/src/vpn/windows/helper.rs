@@ -156,6 +156,7 @@ struct FortinetRetryContext {
     password: String,
     attempts: u32,
     authenticated: bool,
+    fatal_error: bool,
 }
 
 /** UAC helper 的完整内存状态。 */
@@ -528,6 +529,7 @@ async fn connect_fortinet(
             password: password.clone(),
             attempts: 0,
             authenticated: false,
+            fatal_error: false,
         });
     }
 
@@ -560,10 +562,16 @@ async fn start_fortinet_process(
         .arg("--no-dns")
         .arg("--persistent=3")
         .arg("--min-tls=1.0")
-        .arg("--cipher-list=DHE-RSA-AES256-SHA:@SECLEVEL=0")
+        .arg("--cipher-list=DHE-RSA-AES128-SHA:DHE-RSA-AES256-SHA:@SECLEVEL=0")
         .arg("-v")
         .current_dir(&engine_directory)
         .env("PATH", engine_runtime_path(&runtime_directory))
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .env_remove("all_proxy")
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("ALL_PROXY")
         .creation_flags(CREATE_NEW_PROCESS_GROUP)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -616,7 +624,9 @@ async fn handle_fortinet_failure(state: &Arc<Mutex<HelperState>>) {
         } else {
             match guard.fortinet_retry.as_mut() {
                 Some(context)
-                    if context.authenticated && context.attempts < FORTINET_MAX_AUTO_RETRIES =>
+                    if !context.fatal_error
+                        && context.authenticated
+                        && context.attempts < FORTINET_MAX_AUTO_RETRIES =>
                 {
                     context.attempts += 1;
                     Some((
@@ -843,11 +853,24 @@ async fn handle_engine_log(vpn_type: VpnType, text: String, state: &Arc<Mutex<He
     state.lock().await.push_log(vpn_type, text);
 }
 
+/** 识别不可重试的 Windows Fortinet 致命错误，阻止盲目自动重试。 */
+fn is_fatal_fortinet_error(text: &str) -> bool {
+    text.contains("Could not authenticate to gateway")
+        || text.contains("Could not get VPN configuration")
+        || text.contains("Failed to create Wintun")
+        || text.contains("certificate digest is not in the local whitelist")
+}
+
 /** 处理 openfortivpn 的 JSON 事件，并在 Wintun 就绪后安装精确北京分流路由。 */
 async fn handle_fortinet_log(text: &str, state: &Arc<Mutex<HelperState>>) {
     if text.contains("Authenticated.") || text.contains("Remote gateway has allocated a VPN") {
         if let Some(context) = state.lock().await.fortinet_retry.as_mut() {
             context.authenticated = true;
+        }
+    }
+    if is_fatal_fortinet_error(text) {
+        if let Some(context) = state.lock().await.fortinet_retry.as_mut() {
+            context.fatal_error = true;
         }
     }
     let Ok(event) = serde_json::from_str::<serde_json::Value>(text) else {
@@ -922,10 +945,12 @@ async fn handle_fortinet_log(text: &str, state: &Arc<Mutex<HelperState>>) {
         }
         Some("transport_down") => {
             if let Some(reason) = event.get("reason").and_then(serde_json::Value::as_str) {
-                state.lock().await.push_log(
-                    VpnType::Fortinet,
-                    format!("Fortinet 传输层停止原因: {reason}"),
-                );
+                let message = if reason == "keepalive_timeout" {
+                    "Fortinet 传输层保活超时（PPP DPD），正在触发自动重连".to_string()
+                } else {
+                    format!("Fortinet 传输层停止原因: {reason}")
+                };
+                state.lock().await.push_log(VpnType::Fortinet, message);
             }
         }
         Some("tunnel_down") => {
@@ -1589,8 +1614,8 @@ fn is_mfa_prompt(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_atrust_config, is_valid_ipv4_cidr, should_drop_log, toml_escape, HelperState,
-        PIPE_SECURITY_SDDL,
+        build_atrust_config, is_fatal_fortinet_error, is_valid_ipv4_cidr, should_drop_log,
+        toml_escape, HelperState, PIPE_SECURITY_SDDL,
     };
     use crate::vpn::{VpnConfig, VpnType};
     use std::path::Path;
@@ -1678,5 +1703,15 @@ mod tests {
         assert_eq!(logs[0].sequence, 2);
         assert_eq!(logs[0].text, "second");
         assert!(state.logs_after(u64::MAX).is_empty());
+    }
+
+    /** 认证失败或 Wintun 创建失败等致命错误应阻止自动重试。 */
+    #[test]
+    fn identifies_fatal_windows_fortinet_errors() {
+        assert!(is_fatal_fortinet_error(
+            "ERROR: Could not authenticate to gateway"
+        ));
+        assert!(is_fatal_fortinet_error("ERROR: Failed to create Wintun adapter"));
+        assert!(!is_fatal_fortinet_error("INFO: Tunnel is up and running."));
     }
 }

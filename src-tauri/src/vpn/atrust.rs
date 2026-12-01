@@ -429,17 +429,34 @@ async fn handle_client_log(
             let inner = manager.lock().await;
             (inner.atrust_interface.clone(), inner.atrust_route_ready)
         };
-        if route_already_ready {
-            return;
-        }
-        if let Some(interface_name) = interface_name {
-            for _ in 0..20 {
-                if route_uses_interface(&route, &interface_name).await {
-                    manager.lock().await.atrust_route_ready = true;
-                    emit_connected_if_ready(manager, app_handle).await;
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        if !route_already_ready {
+            if let Some(interface_name) = interface_name {
+                // 异步探活路由生效，避免每条 `Add route to` 日志阻塞 stdout/stderr 消费长达 2 秒。
+                let route_manager = manager.clone();
+                let route_app = app_handle.clone();
+                tokio::spawn(async move {
+                    for _ in 0..20 {
+                        let still_active = {
+                            let inner = route_manager.lock().await;
+                            !inner.atrust_route_ready
+                                && matches!(
+                                    inner.atrust_status,
+                                    VpnStatus::Connecting
+                                        | VpnStatus::Authenticating
+                                        | VpnStatus::Connected
+                                )
+                        };
+                        if !still_active {
+                            return;
+                        }
+                        if route_uses_interface(&route, &interface_name).await {
+                            route_manager.lock().await.atrust_route_ready = true;
+                            emit_connected_if_ready(&route_manager, &route_app).await;
+                            return;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                });
             }
         }
     }
@@ -856,31 +873,25 @@ client_data_file = "{}"
             }
         });
 
-        // 监控日志和进程状态的协程
+        // 监控日志和进程状态的协程：双流独立消费，避免单流先 EOF 截断另一路的致命错误日志。
         let watcher = tokio::spawn(async move {
-            let mut reader_out = BufReader::new(stdout).lines();
-            let mut reader_err = BufReader::new(stderr).lines();
-
-            loop {
-                tokio::select! {
-                    line = reader_out.next_line() => {
-                        match line {
-                            Ok(Some(text)) => {
-                                handle_client_log(text, &manager_clone, &app_handle_clone).await;
-                            }
-                            _ => break,
-                        }
-                    }
-                    line = reader_err.next_line() => {
-                        match line {
-                            Ok(Some(text)) => {
-                                handle_client_log(text, &manager_clone, &app_handle_clone).await;
-                            }
-                            _ => break,
-                        }
-                    }
+            let out_manager = manager_clone.clone();
+            let out_app = app_handle_clone.clone();
+            let stdout_task = async move {
+                let mut reader_out = BufReader::new(stdout).lines();
+                while let Ok(Some(text)) = reader_out.next_line().await {
+                    handle_client_log(text, &out_manager, &out_app).await;
                 }
-            }
+            };
+            let err_manager = manager_clone.clone();
+            let err_app = app_handle_clone.clone();
+            let stderr_task = async move {
+                let mut reader_err = BufReader::new(stderr).lines();
+                while let Ok(Some(text)) = reader_err.next_line().await {
+                    handle_client_log(text, &err_manager, &err_app).await;
+                }
+            };
+            tokio::join!(stdout_task, stderr_task);
 
             // 进程退出处理
             let mut inner_lock = manager_clone.lock().await;

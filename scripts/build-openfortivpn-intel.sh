@@ -126,6 +126,8 @@ run_logged openfortivpn-configure ./configure \
   --enable-legacy-pppd \
   --with-pppd=/usr/sbin/pppd
 run_logged openfortivpn-build make -s -j"$(sysctl -n hw.logicalcpu)"
+run_logged openfortivpn-ppp-tests cc -std=c99 -O2 -Wall -Wextra -pedantic -Werror -Isrc src/ppp.c tests/test_ppp_macos.c -o "$WORK_DIRECTORY/test_ppp_macos"
+run_logged openfortivpn-ppp-tests-run "$WORK_DIRECTORY/test_ppp_macos"
 
 file openfortivpn | grep -q "$EXPECTED_FILE_ARCH"
 test "$(./openfortivpn --version)" = "$OPENFORTIVPN_VERSION"
@@ -135,6 +137,8 @@ grep -a -q 'Tunnel ended; reconnecting' openfortivpn
 grep -a -q 'TCP keepalive enabled' openfortivpn
 grep -a -q 'PPP keepalive confirmed' openfortivpn
 grep -a -q 'TLS transport ended while' openfortivpn
+grep -a -q 'macOS native utun reactor started' openfortivpn
+grep -a -q 'YUYAN_UTUN_UP' openfortivpn
 xcrun vtool -show-build openfortivpn | grep -q 'minos 12.0'
 if otool -L openfortivpn | grep -Eq '/(usr/local|opt/homebrew|Cellar|openfortivpn-macos)/'; then
   echo "openfortivpn 仍依赖 Homebrew 或临时目录动态库，禁止进入安装包" >&2

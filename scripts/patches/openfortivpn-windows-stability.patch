@@ -1,8 +1,84 @@
+diff --git a/src/io.h b/src/io.h
+index 3707299..693a90b 100644
+--- a/src/io.h
++++ b/src/io.h
+@@ -25,6 +25,7 @@
+ 
+ #include <stddef.h>
+ #include <stdint.h>
++#include <stdlib.h>
+ 
+ /*
+  * For performance reasons, we store the 6-byte header used by the TLS
+@@ -35,6 +36,8 @@
+ struct ppp_packet {
+ 	struct ppp_packet *next;
+ 	size_t len; // length of data; actual length is 6 + len
++	size_t data_offset; // optional leading offset into pkt_data (used by zero-copy fast path)
++	size_t capacity; // allocated payload capacity for safe slab cache recycling
+ 	uint8_t content[];
+ };
+ #define pkt_header(packet)	((packet)->content)
+@@ -44,6 +47,8 @@ struct ppp_packet_pool {
+ 	pthread_mutex_t mutex;
+ 	pthread_cond_t new_data;
+ 	struct ppp_packet *list_head;
++	struct ppp_packet *list_tail;
++	size_t count;
+ };
+ 
+ #define init_ppp_packet_pool(pool) \
+@@ -51,10 +56,24 @@ struct ppp_packet_pool {
+ 		pthread_mutex_init(&(pool)->mutex, NULL); \
+ 		pthread_cond_init(&(pool)->new_data, NULL); \
+ 		(pool)->list_head = NULL; \
++		(pool)->list_tail = NULL; \
++		(pool)->count = 0; \
+ 	} while (0)
+ 
+ #define destroy_ppp_packet_pool(pool) \
+-	pthread_mutex_destroy(&(pool)->mutex)
++	do { \
++		struct ppp_packet *_pkt = (pool)->list_head; \
++		while (_pkt != NULL) { \
++			struct ppp_packet *_next = _pkt->next; \
++			free(_pkt); \
++			_pkt = _next; \
++		} \
++		(pool)->list_head = NULL; \
++		(pool)->list_tail = NULL; \
++		(pool)->count = 0; \
++		pthread_cond_destroy(&(pool)->new_data); \
++		pthread_mutex_destroy(&(pool)->mutex); \
++	} while (0)
+ 
+ struct tunnel;
+ 
 diff --git a/src/io_win.c b/src/io_win.c
-index c0155eb..68c83f3 100644
+index c0155eb..ecb26b2 100644
 --- a/src/io_win.c
 +++ b/src/io_win.c
-@@ -25,6 +25,7 @@
+@@ -6,16 +6,9 @@
+  *  the Free Software Foundation, either version 3 of the License, or
+  *  (at your option) any later version.
+  *
+- *  This program is distributed in the hope that it will be useful,
+- *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+- *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+- *  GNU General Public License for more details.
+- *
+- *  You should have received a copy of the GNU General Public License
+- *  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+- *
+- *  Windows I/O loop implementation.
+- *  Replaces io.c for Windows builds, using wintun instead of pppd.
++ *  Windows I/O loop implementation with O(1) bounded packet queues,
++ *  slab free-list reuse, zero-copy IPv4 fast path, batched 16 KiB TLS writes,
++ *  and active 10s LCP Echo keepalive with 3-miss / 25s dead-peer detection.
+  */
+ 
+ #ifdef _WIN32
+@@ -25,6 +18,7 @@
  #include "wintun.h"
  #include "ssl.h"
  #include "log.h"
@@ -10,16 +86,32 @@ index c0155eb..68c83f3 100644
  
  #include <windows.h>
  #include <pthread.h>
-@@ -33,6 +34,7 @@
+@@ -32,7 +26,13 @@
+ #include <assert.h>
  #include <string.h>
  
- #define PKT_BUF_SZ 0x1000
-+#define LCP_ECHO_INTERVAL_SECONDS 25
+-#define PKT_BUF_SZ 0x1000
++#define PKT_SLOT_CAPACITY          2048
++#define MAX_POOL_PACKETS           512
++#define MAX_FREE_PACKETS           512
++#define TLS_WRITE_BATCH_BYTES      (16 * 1024)
++#define LCP_ECHO_INTERVAL_SECONDS  10
++#define LCP_DPD_MAX_MISSED_ECHOES  3
++#define LCP_DPD_IDLE_RX_MS         25000ULL
  
  /* Windows semaphore abstraction (matching io.c pattern) */
  typedef HANDLE os_semaphore_t;
-@@ -55,6 +57,54 @@ static volatile LONG shutting_down;
- /* Global variable to pass signal out of its handler */
+@@ -46,15 +46,134 @@ static os_semaphore_t sem_ppp_ready;
+ static os_semaphore_t sem_if_config;
+ static os_semaphore_t sem_stop_io;
+ 
+-/*
+- * Shutdown flag: set to 1 when io_loop wants all threads to exit.
+- * Threads check this after every blocking call returns an error.
+- */
+ static volatile LONG shutting_down;
+-
+-/* Global variable to pass signal out of its handler */
  volatile long sig_received;
  
 +enum io_stop_reason {
@@ -32,11 +124,86 @@ index c0155eb..68c83f3 100644
 +	IO_STOP_TUN_READ,
 +	IO_STOP_TUN_WRITE,
 +	IO_STOP_INTERFACE,
++	IO_STOP_KEEPALIVE_TIMEOUT,
 +	IO_STOP_INTERNAL
 +};
 +
 +static volatile LONG stop_reason;
 +static volatile LONG echo_identifier;
++static volatile LONG unanswered_echoes;
++static volatile LONG64 last_rx_tick_ms;
++
++/* Reusable fixed-size packet cache to avoid per-packet malloc/free churn */
++static pthread_mutex_t free_list_mutex;
++static struct ppp_packet *free_list_head;
++static size_t free_list_count;
++
++static struct ppp_packet *pkt_alloc(size_t needed_len)
++{
++	struct ppp_packet *pkt = NULL;
++
++	if (needed_len <= PKT_SLOT_CAPACITY) {
++		pthread_mutex_lock(&free_list_mutex);
++		if (free_list_head != NULL) {
++			pkt = free_list_head;
++			free_list_head = pkt->next;
++			free_list_count--;
++		}
++		pthread_mutex_unlock(&free_list_mutex);
++		if (pkt == NULL) {
++			pkt = malloc(sizeof(*pkt) + 6 + PKT_SLOT_CAPACITY);
++			if (pkt)
++				pkt->capacity = PKT_SLOT_CAPACITY;
++		}
++	} else {
++		pkt = malloc(sizeof(*pkt) + 6 + needed_len);
++		if (pkt)
++			pkt->capacity = needed_len;
++	}
++
++	if (pkt) {
++		pkt->next = NULL;
++		pkt->len = 0;
++		pkt->data_offset = 0;
++	}
++	return pkt;
++}
++
++static void pkt_release(struct ppp_packet *pkt)
++{
++	if (!pkt)
++		return;
++	if (pkt->capacity == PKT_SLOT_CAPACITY) {
++		pthread_mutex_lock(&free_list_mutex);
++		if (free_list_count < MAX_FREE_PACKETS) {
++			pkt->next = free_list_head;
++			free_list_head = pkt;
++			free_list_count++;
++			pthread_mutex_unlock(&free_list_mutex);
++			return;
++		}
++		pthread_mutex_unlock(&free_list_mutex);
++	}
++	free(pkt);
++}
++
++static void pkt_cache_destroy(void)
++{
++	struct ppp_packet *pkt;
++
++	pthread_mutex_lock(&free_list_mutex);
++	pkt = free_list_head;
++	free_list_head = NULL;
++	free_list_count = 0;
++	pthread_mutex_unlock(&free_list_mutex);
++
++	while (pkt) {
++		struct ppp_packet *next = pkt->next;
++		free(pkt);
++		pkt = next;
++	}
++	pthread_mutex_destroy(&free_list_mutex);
++}
 +
 +static void request_io_stop(enum io_stop_reason reason)
 +{
@@ -63,6 +230,8 @@ index c0155eb..68c83f3 100644
 +		return "wintun_write_failed";
 +	case IO_STOP_INTERFACE:
 +		return "interface_configuration_failed";
++	case IO_STOP_KEEPALIVE_TIMEOUT:
++		return "keepalive_timeout";
 +	case IO_STOP_INTERNAL:
 +		return "internal_io_failure";
 +	default:
@@ -73,7 +242,7 @@ index c0155eb..68c83f3 100644
  int get_sig_received(void)
  {
  	return (int)sig_received;
-@@ -66,7 +116,7 @@ static BOOL WINAPI win_ctrl_handler(DWORD ctrl_type)
+@@ -66,42 +185,46 @@ static BOOL WINAPI win_ctrl_handler(DWORD ctrl_type)
  	    ctrl_type == CTRL_BREAK_EVENT ||
  	    ctrl_type == CTRL_CLOSE_EVENT) {
  		InterlockedExchange(&sig_received, SIGTERM);
@@ -82,21 +251,164 @@ index c0155eb..68c83f3 100644
  		return TRUE;
  	}
  	return FALSE;
-@@ -159,32 +209,44 @@ static void *ssl_read_thread(void *arg)
+ }
+ 
+ /*
+- * Packet pool operations.
+- *
+- * pool_pop blocks until a packet is available. To unblock a thread
+- * during shutdown, push a NULL-length poison pill via pool_poison.
++ * O(1) bounded FIFO packet queue operations.
++ * Control/poison packets (force == 1) bypass the data watermark.
+  */
+-static void pool_push(struct ppp_packet_pool *pool,
+-                      struct ppp_packet *new)
++static void pool_push_ex(struct ppp_packet_pool *pool,
++                         struct ppp_packet *new_pkt, int force)
+ {
+-	struct ppp_packet *current;
+-
+ 	pthread_mutex_lock(&pool->mutex);
+ 
+-	new->next = NULL;
+-	current = pool->list_head;
+-	if (current == NULL) {
+-		pool->list_head = new;
++	if (!force && pool->count >= MAX_POOL_PACKETS) {
++		pthread_mutex_unlock(&pool->mutex);
++		pkt_release(new_pkt);
++		return;
++	}
++
++	new_pkt->next = NULL;
++	if (pool->list_tail == NULL) {
++		pool->list_head = new_pkt;
++		pool->list_tail = new_pkt;
+ 	} else {
+-		while (current->next != NULL)
+-			current = current->next;
+-		current->next = new;
++		pool->list_tail->next = new_pkt;
++		pool->list_tail = new_pkt;
+ 	}
++	pool->count++;
+ 
+ 	pthread_cond_signal(&pool->new_data);
+ 	pthread_mutex_unlock(&pool->mutex);
+ }
+ 
+-/*
+- * Returns NULL during shutdown (poison pill received).
+- */
++static void pool_push(struct ppp_packet_pool *pool, struct ppp_packet *new_pkt)
++{
++	pool_push_ex(pool, new_pkt, 0);
++}
++
+ static struct ppp_packet *pool_pop(struct ppp_packet_pool *pool)
+ {
+ 	struct ppp_packet *packet;
+@@ -111,35 +234,71 @@ static struct ppp_packet *pool_pop(struct ppp_packet_pool *pool)
+ 		pthread_cond_wait(&pool->new_data, &pool->mutex);
+ 	packet = pool->list_head;
+ 	pool->list_head = packet->next;
++	if (pool->list_head == NULL)
++		pool->list_tail = NULL;
++	pool->count--;
+ 	pthread_mutex_unlock(&pool->mutex);
+ 
+-	/* Poison pill: len == 0 and allocated with just the header */
++	packet->next = NULL;
+ 	if (packet->len == 0) {
+ 		free(packet);
+ 		return NULL;
+ 	}
++	return packet;
++}
++
++/* Non-blocking pop for coalescing consecutive frames into one TLS record */
++static struct ppp_packet *pool_try_pop_if_fits(struct ppp_packet_pool *pool,
++                                               size_t remaining_bytes,
++                                               int *saw_poison)
++{
++	struct ppp_packet *packet;
+ 
++	pthread_mutex_lock(&pool->mutex);
++	packet = pool->list_head;
++	if (packet == NULL) {
++		pthread_mutex_unlock(&pool->mutex);
++		return NULL;
++	}
++	if (packet->len == 0) {
++		pool->list_head = packet->next;
++		if (pool->list_head == NULL)
++			pool->list_tail = NULL;
++		pool->count--;
++		pthread_mutex_unlock(&pool->mutex);
++		free(packet);
++		if (saw_poison)
++			*saw_poison = 1;
++		return NULL;
++	}
++	if (6 + packet->len > remaining_bytes) {
++		pthread_mutex_unlock(&pool->mutex);
++		return NULL;
++	}
++	pool->list_head = packet->next;
++	if (pool->list_head == NULL)
++		pool->list_tail = NULL;
++	pool->count--;
++	pthread_mutex_unlock(&pool->mutex);
++
++	packet->next = NULL;
+ 	return packet;
+ }
+ 
+-/*
+- * Push a poison pill to unblock a thread waiting in pool_pop.
+- */
+ static void pool_poison(struct ppp_packet_pool *pool)
+ {
+-	struct ppp_packet *pill;
++	struct ppp_packet *pill = malloc(sizeof(*pill) + 6);
+ 
+-	pill = malloc(sizeof(*pill) + 6);
+ 	if (!pill)
+ 		return;
+ 	pill->len = 0;
++	pill->data_offset = 0;
+ 	pill->next = NULL;
+-	pool_push(pool, pill);
++	pool_push_ex(pool, pill, 1);
+ }
+ 
+ /*
+- * Thread: Read packets from TLS socket, process through PPP.
+- * Exits when SSL_read returns an error (socket closed by shutdown).
++ * Thread: Read packets from TLS socket, process through PPP or zero-copy IPv4 fast path.
+  */
+ static void *ssl_read_thread(void *arg)
+ {
+@@ -159,32 +318,58 @@ static void *ssl_read_thread(void *arg)
  		int ppp_ret;
  
  		ret = safe_ssl_read_all(tunnel->ssl_handle, header, 6);
 -		if (ret < 0)
 -			break;
 +		if (ret < 0) {
-+			log_warn("TLS tunnel read stopped (%s).\n", err_ssl_str(ret));
-+			request_io_stop(IO_STOP_TLS_READ);
++			if (!InterlockedCompareExchange(&shutting_down, 0, 0)) {
++				log_warn("TLS tunnel read stopped (%s).\n", err_ssl_str(ret));
++				request_io_stop(IO_STOP_TLS_READ);
++			}
 +			return NULL;
 +		}
  
- 		total = (header[0] << 8) | header[1];
- 		magic = (header[2] << 8) | header[3];
- 		size  = (header[4] << 8) | header[5];
+-		total = (header[0] << 8) | header[1];
+-		magic = (header[2] << 8) | header[3];
+-		size  = (header[4] << 8) | header[5];
++		total = (uint16_t)((header[0] << 8) | header[1]);
++		magic = (uint16_t)((header[2] << 8) | header[3]);
++		size  = (uint16_t)((header[4] << 8) | header[5]);
  
 -		if (magic != 0x5050)
 -			break;
@@ -109,9 +421,10 @@ index c0155eb..68c83f3 100644
  		if (size == 0)
  			continue;
  
- 		packet = malloc(sizeof(*packet) + 6 + size);
+-		packet = malloc(sizeof(*packet) + 6 + size);
 -		if (!packet)
 -			break;
++		packet = pkt_alloc(size);
 +		if (!packet) {
 +			log_error("Unable to allocate a gateway packet.\n");
 +			request_io_stop(IO_STOP_INTERNAL);
@@ -122,88 +435,288 @@ index c0155eb..68c83f3 100644
  		ret = safe_ssl_read_all(tunnel->ssl_handle,
  		                        pkt_data(packet), size);
  		if (ret < 0) {
-+			log_warn("TLS tunnel payload read stopped (%s).\n",
-+			         err_ssl_str(ret));
- 			free(packet);
+-			free(packet);
 -			break;
-+			request_io_stop(IO_STOP_TLS_READ);
++			if (!InterlockedCompareExchange(&shutting_down, 0, 0)) {
++				log_warn("TLS tunnel payload read stopped (%s).\n",
++				         err_ssl_str(ret));
++				request_io_stop(IO_STOP_TLS_READ);
++			}
++			pkt_release(packet);
 +			return NULL;
  		}
  
 -		log_debug("gateway ---> tun (%u bytes)\n", size);
++		InterlockedExchange64(&last_rx_tick_ms, (LONG64)GetTickCount64());
 +		log_debug_all("gateway ---> tun (%u bytes)\n", size);
++
++		/* Zero-copy IPv4 fast path: skip ppp_process_incoming malloc/memcpy */
++		if (tunnel->state == STATE_UP && size > 2 &&
++		    pkt_data(packet)[0] == 0x00 && pkt_data(packet)[1] == 0x21) {
++			packet->data_offset = 2;
++			packet->len = size - 2;
++			pool_push(&tunnel->ssl_to_pty_pool, packet);
++			continue;
++		}
  
  		ppp_ret = ppp_process_incoming(ppp_ctx,
  		                               pkt_data(packet), size,
-@@ -206,9 +268,11 @@ static void *ssl_read_thread(void *arg)
+@@ -192,92 +377,143 @@ static void *ssl_read_thread(void *arg)
+ 		                               &ip_payload, &ip_len);
+ 
+ 		if (ppp_ret == PPP_RET_IP_PACKET) {
+-			struct ppp_packet *ip_pkt;
+-
+-			ip_pkt = malloc(sizeof(*ip_pkt) + 6 + ip_len);
+-			if (ip_pkt) {
+-				ip_pkt->len = ip_len;
+-				memcpy(pkt_data(ip_pkt),
+-				       ip_payload, ip_len);
+-				pool_push(&tunnel->ssl_to_pty_pool,
+-				          ip_pkt);
++			if (ip_payload && ip_len > 0) {
++				struct ppp_packet *ip_pkt = pkt_alloc(ip_len);
++				if (ip_pkt) {
++					ip_pkt->len = ip_len;
++					memcpy(pkt_data(ip_pkt), ip_payload, ip_len);
++					pool_push(&tunnel->ssl_to_pty_pool, ip_pkt);
++				}
+ 			}
+ 			free(ip_payload);
  		} else if (ppp_ret == PPP_RET_NEGOTIATE) {
  			SEM_POST(&sem_if_config);
++		} else if (ppp_ret == PPP_RET_ECHO_REPLY) {
++			InterlockedExchange(&unanswered_echoes, 0);
++			if (ppp_ctx->echo_replies == 1 || ppp_ctx->echo_replies % 12 == 0)
++				log_debug("PPP keepalive confirmed: received %u LCP echo replies.\n",
++				          ppp_ctx->echo_replies);
  		} else if (ppp_ret == PPP_RET_TERMINATED) {
 +			log_warn("FortiGate requested PPP tunnel termination.\n");
  			free(response);
- 			free(packet);
+-			free(packet);
 -			break;
++			pkt_release(packet);
 +			request_io_stop(IO_STOP_PEER_TERMINATED);
 +			return NULL;
  		}
  
  		if (response) {
-@@ -228,7 +292,6 @@ static void *ssl_read_thread(void *arg)
- 		free(packet);
+-			struct ppp_packet *resp_pkt;
++			struct ppp_packet *resp_pkt = pkt_alloc(resp_len);
+ 
+-			resp_pkt = malloc(sizeof(*resp_pkt) + 6 + resp_len);
+ 			if (resp_pkt) {
+ 				resp_pkt->len = resp_len;
+-				memcpy(pkt_data(resp_pkt),
+-				       response, resp_len);
+-				pool_push(&tunnel->pty_to_ssl_pool,
+-				          resp_pkt);
++				memcpy(pkt_data(resp_pkt), response, resp_len);
++				pool_push_ex(&tunnel->pty_to_ssl_pool, resp_pkt, 1);
+ 			}
+ 			free(response);
+ 		}
+ 
+-		free(packet);
++		pkt_release(packet);
  	}
  
 -	SEM_POST(&sem_stop_io);
  	return NULL;
  }
  
-@@ -266,11 +329,16 @@ static void *ssl_write_thread(void *arg)
- 		                 &shutting_down, 0, 0));
++static void format_fortinet_header(struct ppp_packet *packet)
++{
++	size_t total = 6 + packet->len;
++
++	pkt_header(packet)[0] = (uint8_t)(total >> 8);
++	pkt_header(packet)[1] = (uint8_t)(total & 0xff);
++	pkt_header(packet)[2] = 0x50;
++	pkt_header(packet)[3] = 0x50;
++	pkt_header(packet)[4] = (uint8_t)(packet->len >> 8);
++	pkt_header(packet)[5] = (uint8_t)(packet->len & 0xff);
++}
++
+ /*
+- * Thread: Pop PPP packets and write to TLS.
+- * Exits when it receives a poison pill (NULL from pool_pop).
++ * Thread: Pop PPP packets and write to TLS with up to 16 KiB record coalescing.
+  */
+ static void *ssl_write_thread(void *arg)
+ {
+ 	struct tunnel *tunnel = (struct tunnel *)arg;
++	uint8_t *batch_buf;
  
- 		free(packet);
+ 	log_debug("%s thread\n", __func__);
++	batch_buf = malloc(TLS_WRITE_BATCH_BYTES);
++	if (!batch_buf) {
++		request_io_stop(IO_STOP_INTERNAL);
++		return NULL;
++	}
+ 
+ 	while (1) {
+ 		struct ppp_packet *packet;
++		struct ppp_packet *next_pkt;
++		int saw_poison = 0;
+ 		int ret;
+ 
+ 		packet = pool_pop(&tunnel->pty_to_ssl_pool);
+ 		if (!packet)
+ 			break; /* poison pill */
+ 
+-		pkt_header(packet)[0] = (6 + packet->len) >> 8;
+-		pkt_header(packet)[1] = (6 + packet->len) & 0xff;
+-		pkt_header(packet)[2] = 0x50;
+-		pkt_header(packet)[3] = 0x50;
+-		pkt_header(packet)[4] = packet->len >> 8;
+-		pkt_header(packet)[5] = packet->len & 0xff;
+-
+-		do {
+-			ret = safe_ssl_write(tunnel->ssl_handle,
+-			                     packet->content,
+-			                     6 + packet->len);
+-		} while (ret == 0 &&
+-		         !InterlockedCompareExchange(
+-		                 &shutting_down, 0, 0));
++		format_fortinet_header(packet);
++
++		/* Try coalescing any immediately queued packets into a single TLS write */
++		if (6 + packet->len < TLS_WRITE_BATCH_BYTES &&
++		    (next_pkt = pool_try_pop_if_fits(&tunnel->pty_to_ssl_pool,
++		                                     TLS_WRITE_BATCH_BYTES - (6 + packet->len),
++		                                     &saw_poison)) != NULL) {
++			size_t batch_len = 6 + packet->len;
++
++			memcpy(batch_buf, packet->content, batch_len);
++			pkt_release(packet);
++
++			do {
++				format_fortinet_header(next_pkt);
++				memcpy(&batch_buf[batch_len], next_pkt->content, 6 + next_pkt->len);
++				batch_len += 6 + next_pkt->len;
++				pkt_release(next_pkt);
++				if (batch_len >= TLS_WRITE_BATCH_BYTES)
++					break;
++				next_pkt = pool_try_pop_if_fits(&tunnel->pty_to_ssl_pool,
++				                                TLS_WRITE_BATCH_BYTES - batch_len,
++				                                &saw_poison);
++			} while (next_pkt != NULL);
++
++			do {
++				ret = safe_ssl_write(tunnel->ssl_handle,
++				                     batch_buf, (int)batch_len);
++			} while (ret == 0 &&
++			         !InterlockedCompareExchange(&shutting_down, 0, 0));
++		} else {
++			/* Single packet fast path: zero extra copy, 0ms latency */
++			do {
++				ret = safe_ssl_write(tunnel->ssl_handle,
++				                     packet->content,
++				                     (int)(6 + packet->len));
++			} while (ret == 0 &&
++			         !InterlockedCompareExchange(&shutting_down, 0, 0));
++			pkt_release(packet);
++		}
+ 
+-		free(packet);
 -		if (ret < 0)
--			break;
 +		if (ret < 0) {
 +			if (!InterlockedCompareExchange(&shutting_down, 0, 0)) {
 +				log_warn("TLS tunnel write stopped (%s).\n",
 +				         err_ssl_str(ret));
 +				request_io_stop(IO_STOP_TLS_WRITE);
 +			}
++			free(batch_buf);
 +			return NULL;
 +		}
++		if (saw_poison)
+ 			break;
  	}
  
 -	SEM_POST(&sem_stop_io);
++	free(batch_buf);
  	return NULL;
  }
  
-@@ -302,8 +370,12 @@ static void *tun_read_thread(void *arg)
+ /*
+- * Thread: Read IP packets from wintun, encapsulate in PPP.
+- * Exits when the wintun session is ended (ReceivePacket returns NULL
+- * and GetLastError is ERROR_INVALID_DATA after EndSession).
++ * Thread: Read IP packets from Wintun, encapsulate in-place with PPP IPv4 prefix.
+  */
+ static void *tun_read_thread(void *arg)
+ {
+@@ -289,9 +525,10 @@ static void *tun_read_thread(void *arg)
+ 	HANDLE read_event;
+ 
+ 	SEM_WAIT(&sem_ppp_ready);
++	if (InterlockedCompareExchange(&shutting_down, 0, 0))
++		return NULL;
+ 
+ 	log_debug("%s thread\n", __func__);
+-
+ 	read_event = api->GetReadWaitEvent(session);
+ 
+ 	while (!InterlockedCompareExchange(&shutting_down, 0, 0)) {
+@@ -302,53 +539,48 @@ static void *tun_read_thread(void *arg)
  		wait_ret = WaitForSingleObject(read_event, 1000);
  		if (wait_ret == WAIT_TIMEOUT)
  			continue;
 -		if (wait_ret != WAIT_OBJECT_0)
 -			break;
 +		if (wait_ret != WAIT_OBJECT_0) {
-+			log_error("Waiting for Wintun packets failed (error %lu).\n",
-+			          GetLastError());
-+			request_io_stop(IO_STOP_TUN_READ);
++			if (!InterlockedCompareExchange(&shutting_down, 0, 0)) {
++				log_error("Waiting for Wintun packets failed (error %lu).\n",
++				          GetLastError());
++				request_io_stop(IO_STOP_TUN_READ);
++			}
 +			return NULL;
 +		}
++
++		while ((pkt = api->ReceivePacket(session, &pkt_size)) != NULL) {
++			/* Filter to IPv4 packets (version nibble == 4) */
++			if (pkt_size >= 20 && (pkt[0] >> 4) == 4) {
++				size_t ppp_len = (size_t)pkt_size + 2;
++				struct ppp_packet *packet = pkt_alloc(ppp_len);
  
- 		while ((pkt = api->ReceivePacket(session,
- 		                                 &pkt_size)) != NULL) {
-@@ -323,7 +395,7 @@ static void *tun_read_thread(void *arg)
- 					pool_push(
- 					        &tunnel->pty_to_ssl_pool,
- 					        packet);
+-		while ((pkt = api->ReceivePacket(session,
+-		                                 &pkt_size)) != NULL) {
+-			uint8_t *ppp_data;
+-			size_t ppp_len;
+-			struct ppp_packet *packet;
+-
+-			if (ppp_encapsulate_ip(pkt, pkt_size,
+-			                       &ppp_data,
+-			                       &ppp_len) == 0) {
+-				packet = malloc(sizeof(*packet) +
+-				                6 + ppp_len);
+ 				if (packet) {
+ 					packet->len = ppp_len;
+-					memcpy(pkt_data(packet),
+-					       ppp_data, ppp_len);
+-					pool_push(
+-					        &tunnel->pty_to_ssl_pool,
+-					        packet);
 -					log_debug(
-+					log_debug_all(
- 					        "tun ---> gateway (%lu bytes)\n",
- 					        (unsigned long)ppp_len);
+-					        "tun ---> gateway (%lu bytes)\n",
+-					        (unsigned long)ppp_len);
++					pkt_data(packet)[0] = 0x00;
++					pkt_data(packet)[1] = 0x21;
++					memcpy(pkt_data(packet) + 2, pkt, pkt_size);
++					pool_push(&tunnel->pty_to_ssl_pool, packet);
++					log_debug_all("tun ---> gateway (%lu bytes)\n",
++					              (unsigned long)ppp_len);
  				}
-@@ -337,11 +409,15 @@ static void *tun_read_thread(void *arg)
- 		 * ReceivePacket returned NULL. If the session was
- 		 * ended by shutdown, ERROR_INVALID_DATA is set.
- 		 */
+-				free(ppp_data);
+ 			}
+-
+ 			api->ReleaseReceivePacket(session, pkt);
+ 		}
+ 
+-		/*
+-		 * ReceivePacket returned NULL. If the session was
+-		 * ended by shutdown, ERROR_INVALID_DATA is set.
+-		 */
 -		if (GetLastError() == ERROR_INVALID_DATA)
 -			break;
 +		if (GetLastError() == ERROR_INVALID_DATA) {
@@ -219,33 +732,60 @@ index c0155eb..68c83f3 100644
  	return NULL;
  }
  
-@@ -376,15 +452,61 @@ static void *tun_write_thread(void *arg)
- 			memcpy(buf, pkt_data(packet), packet->len);
+ /*
+- * Thread: Pop IP packets and write to wintun.
+- * Exits when it receives a poison pill or AllocateSendPacket fails
+- * because the session was ended.
++ * Thread: Pop IP packets and write to Wintun.
+  */
+ static void *tun_write_thread(void *arg)
+ {
+@@ -359,6 +591,8 @@ static void *tun_write_thread(void *arg)
+ 	        (struct wintun_api *)tunnel->tun_adapter;
+ 
+ 	SEM_WAIT(&sem_ppp_ready);
++	if (InterlockedCompareExchange(&shutting_down, 0, 0))
++		return NULL;
+ 
+ 	log_debug("%s thread\n", __func__);
+ 
+@@ -370,27 +604,83 @@ static void *tun_write_thread(void *arg)
+ 		if (!packet)
+ 			break; /* poison pill */
+ 
+-		buf = api->AllocateSendPacket(session,
+-		                              (DWORD)packet->len);
++		buf = api->AllocateSendPacket(session, (DWORD)packet->len);
+ 		if (buf) {
+-			memcpy(buf, pkt_data(packet), packet->len);
++			memcpy(buf, pkt_data(packet) + packet->data_offset, packet->len);
  			api->SendPacket(session, buf);
  		} else {
 -			/* Session ended — exit cleanly */
+-			free(packet);
+-			break;
 +			if (!InterlockedCompareExchange(&shutting_down, 0, 0)) {
 +				log_error("Allocating a Wintun send packet failed (error %lu).\n",
 +				          GetLastError());
 +				request_io_stop(IO_STOP_TUN_WRITE);
 +			}
- 			free(packet);
--			break;
++			pkt_release(packet);
 +			return NULL;
  		}
  
- 		free(packet);
+-		free(packet);
++		pkt_release(packet);
  	}
  
 -	SEM_POST(&sem_stop_io);
-+	return NULL;
-+}
-+
-+/*
-+ * Send an RFC 1661 LCP Echo-Request periodically after IPCP is ready.
-+ * This keeps NAT mappings and legacy FortiGate sessions active even when
-+ * user traffic is idle. Echo replies continue to be handled by ssl_read.
-+ */
+ 	return NULL;
+ }
+ 
+ /*
+- * Thread: Wait for PPP negotiation, then configure the interface.
++ * Send RFC 1661 LCP Echo-Request every 10s and enforce dead-peer detection
++ * when 3 consecutive echoes go unanswered with >= 25s of silent gateway RX.
+  */
 +static void *keepalive_thread(void *arg)
 +{
 +	struct tunnel *tunnel = (struct tunnel *)arg;
@@ -262,29 +802,77 @@ index c0155eb..68c83f3 100644
 +			Sleep(1000);
 +		}
 +		if (tunnel->state == STATE_UP) {
-+			uint8_t *echo_data;
-+			size_t echo_len;
-+			uint8_t id = (uint8_t)InterlockedIncrement(&echo_identifier);
++			LONG missed = InterlockedCompareExchange(&unanswered_echoes, 0, 0);
++			ULONGLONG now_ms = GetTickCount64();
++			ULONGLONG last_rx = (ULONGLONG)InterlockedCompareExchange64(&last_rx_tick_ms, 0, 0);
 +
-+			if (ppp_build_echo_request(id, ppp_ctx->magic_number,
-+			                           &echo_data, &echo_len) == 0) {
-+				struct ppp_packet *packet =
-+				        malloc(sizeof(*packet) + 6 + echo_len);
++			if (missed >= LCP_DPD_MAX_MISSED_ECHOES &&
++			    now_ms >= last_rx &&
++			    (now_ms - last_rx) >= LCP_DPD_IDLE_RX_MS) {
++				log_warn("PPP keepalive timeout: %ld unanswered LCP echoes and %llu ms without gateway RX.\n",
++				         missed, (unsigned long long)(now_ms - last_rx));
++				request_io_stop(IO_STOP_KEEPALIVE_TIMEOUT);
++				return NULL;
++			}
 +
-+				if (packet) {
-+					packet->len = echo_len;
-+					memcpy(pkt_data(packet), echo_data, echo_len);
-+					pool_push(&tunnel->pty_to_ssl_pool, packet);
-+					log_debug("Sent LCP Echo-Request keepalive.\n");
++			{
++				uint8_t *echo_data;
++				size_t echo_len;
++				uint8_t id = (uint8_t)InterlockedIncrement(&echo_identifier);
++
++				if (ppp_build_echo_request(id, ppp_ctx->magic_number,
++				                           &echo_data, &echo_len) == 0) {
++					struct ppp_packet *packet = pkt_alloc(echo_len);
++
++					if (packet) {
++						packet->len = echo_len;
++						memcpy(pkt_data(packet), echo_data, echo_len);
++						pool_push_ex(&tunnel->pty_to_ssl_pool, packet, 1);
++						InterlockedIncrement(&unanswered_echoes);
++						log_debug("Sent LCP Echo-Request keepalive.\n");
++					}
++					free(echo_data);
 +				}
-+				free(echo_data);
 +			}
 +		}
 +	}
- 	return NULL;
- }
++	return NULL;
++}
++
+ static void *if_config_thread(void *arg)
+ {
+ 	struct tunnel *tunnel = (struct tunnel *)arg;
+@@ -399,16 +689,19 @@ static void *if_config_thread(void *arg)
+ 	log_debug("%s thread\n", __func__);
  
-@@ -423,7 +545,7 @@ static void *if_config_thread(void *arg)
+ 	SEM_WAIT(&sem_if_config);
++	if (InterlockedCompareExchange(&shutting_down, 0, 0))
++		return NULL;
+ 
+-	/* Unblock tun_read and tun_write */
+ 	SEM_POST(&sem_ppp_ready);
+ 	SEM_POST(&sem_ppp_ready);
+ 
+-	while (timeout > 0) {
++	while (timeout > 0 && !InterlockedCompareExchange(&shutting_down, 0, 0)) {
+ 		if (ppp_interface_is_up(tunnel)) {
+ 			if (tunnel->on_ppp_if_up != NULL)
+ 				if (tunnel->on_ppp_if_up(tunnel))
+ 					goto error;
++			InterlockedExchange64(&last_rx_tick_ms, (LONG64)GetTickCount64());
++			InterlockedExchange(&unanswered_echoes, 0);
+ 			tunnel->state = STATE_UP;
+ 			break;
+ 		}
+@@ -416,14 +709,14 @@ static void *if_config_thread(void *arg)
+ 		timeout -= 200;
+ 	}
+ 
+-	if (tunnel->state != STATE_UP) {
++	if (tunnel->state != STATE_UP && !InterlockedCompareExchange(&shutting_down, 0, 0)) {
+ 		log_error("Timed out waiting for interface UP.\n");
+ 		goto error;
+ 	}
  
  	return NULL;
  error:
@@ -293,7 +881,7 @@ index c0155eb..68c83f3 100644
  	return NULL;
  }
  
-@@ -437,8 +559,11 @@ int io_loop(struct tunnel *tunnel)
+@@ -437,8 +730,17 @@ int io_loop(struct tunnel *tunnel)
  	pthread_t ssl_read_thr;
  	pthread_t ssl_write_thr;
  	pthread_t if_config_thr;
@@ -302,22 +890,67 @@ index c0155eb..68c83f3 100644
  	InterlockedExchange(&shutting_down, 0);
 +	InterlockedExchange(&stop_reason, IO_STOP_NONE);
 +	InterlockedExchange(&echo_identifier, 0);
++	InterlockedExchange(&unanswered_echoes, 0);
++	InterlockedExchange64(&last_rx_tick_ms, (LONG64)GetTickCount64());
++
++	pthread_mutex_init(&free_list_mutex, NULL);
++	free_list_head = NULL;
++	free_list_count = 0;
  
  	SEM_INIT(&sem_ppp_ready, 0, 0);
  	SEM_INIT(&sem_if_config, 0, 0);
-@@ -491,13 +616,25 @@ int io_loop(struct tunnel *tunnel)
- 	    pthread_create(&tun_write_thr, NULL,
- 	                   tun_write_thread, tunnel) ||
- 	    pthread_create(&if_config_thr, NULL,
--	                   if_config_thread, tunnel)) {
-+	                   if_config_thread, tunnel) ||
-+	    pthread_create(&keepalive_thr, NULL,
-+	                   keepalive_thread, tunnel)) {
- 		log_error("Failed to create I/O threads\n");
+@@ -453,6 +755,7 @@ int io_loop(struct tunnel *tunnel)
+ 	               sizeof(int))) {
+ 		log_error("setsockopt TCP_NODELAY: %d\n",
+ 		          WSAGetLastError());
++		ret = 1;
  		goto err_cleanup;
  	}
  
- 	/* Block until any thread signals shutdown */
+@@ -467,75 +770,64 @@ int io_loop(struct tunnel *tunnel)
+ 
+ 		if (ppp_start_negotiation(ppp_ctx, &start_pkt,
+ 		                          &start_len) == 0) {
+-			struct ppp_packet *pkt;
++			struct ppp_packet *pkt = pkt_alloc(start_len);
+ 
+-			pkt = malloc(sizeof(*pkt) + 6 + start_len);
+ 			if (pkt) {
+ 				pkt->len = start_len;
+-				memcpy(pkt_data(pkt), start_pkt,
+-				       start_len);
+-				pool_push(&tunnel->pty_to_ssl_pool,
+-				          pkt);
++				memcpy(pkt_data(pkt), start_pkt, start_len);
++				pool_push_ex(&tunnel->pty_to_ssl_pool, pkt, 1);
+ 			}
+ 			free(start_pkt);
+ 		}
+ 	}
+ 
+-	/* Create worker threads */
+-	if (pthread_create(&ssl_read_thr, NULL,
+-	                   ssl_read_thread, tunnel) ||
+-	    pthread_create(&ssl_write_thr, NULL,
+-	                   ssl_write_thread, tunnel) ||
+-	    pthread_create(&tun_read_thr, NULL,
+-	                   tun_read_thread, tunnel) ||
+-	    pthread_create(&tun_write_thr, NULL,
+-	                   tun_write_thread, tunnel) ||
+-	    pthread_create(&if_config_thr, NULL,
+-	                   if_config_thread, tunnel)) {
++	if (pthread_create(&ssl_read_thr, NULL, ssl_read_thread, tunnel) ||
++	    pthread_create(&ssl_write_thr, NULL, ssl_write_thread, tunnel) ||
++	    pthread_create(&tun_read_thr, NULL, tun_read_thread, tunnel) ||
++	    pthread_create(&tun_write_thr, NULL, tun_write_thread, tunnel) ||
++	    pthread_create(&if_config_thr, NULL, if_config_thread, tunnel) ||
++	    pthread_create(&keepalive_thr, NULL, keepalive_thread, tunnel)) {
+ 		log_error("Failed to create I/O threads\n");
++		ret = 1;
+ 		goto err_cleanup;
+ 	}
+ 
+-	/* Block until any thread signals shutdown */
  	SEM_WAIT(&sem_stop_io);
 +	{
 +		LONG reason = InterlockedCompareExchange(&stop_reason, 0, 0);
@@ -331,40 +964,148 @@ index c0155eb..68c83f3 100644
 +	}
  
  	/*
- 	 * Graceful shutdown sequence:
-@@ -545,6 +682,7 @@ int io_loop(struct tunnel *tunnel)
+-	 * Graceful shutdown sequence:
+-	 * 1. Set shutdown flag so loops check on next iteration
+-	 * 2. Close the SSL socket — unblocks ssl_read/ssl_write
+-	 * 3. End the wintun session — unblocks tun_read/tun_write
+-	 * 4. Poison the packet pools — unblocks pool_pop waiters
+-	 * 5. Join all threads (they exit through normal error paths)
++	 * Race-free shutdown sequence:
++	 * 1. Set shutting_down so loops exit cleanly
++	 * 2. Half-close socket (SD_BOTH) to unblock SSL_read/SSL_write WITHOUT freeing SSL_handle yet
++	 * 3. End Wintun session and poison queues to unblock all threads
++	 * 4. Join ALL threads before freeing SSL_handle / closing socket
+ 	 */
+ 	log_info("Shutting down I/O...\n");
+ 	InterlockedExchange(&shutting_down, 1);
+ 
+-	/* Unblock SSL threads by closing the socket */
+-	if (tunnel->ssl_handle) {
+-		SSL_shutdown(tunnel->ssl_handle);
+-		SSL_free(tunnel->ssl_handle);
+-		tunnel->ssl_handle = NULL;
+-	}
+-	if (tunnel->ssl_socket >= 0) {
+-		closesocket(tunnel->ssl_socket);
+-		tunnel->ssl_socket = -1;
+-	}
++	if (tunnel->ssl_socket >= 0)
++		shutdown((SOCKET)tunnel->ssl_socket, SD_BOTH);
+ 
+-	/* Unblock TUN threads by ending the session */
+ 	if (tunnel->tun_session) {
+ 		struct wintun_api *api =
+ 		        (struct wintun_api *)tunnel->tun_adapter;
+ 
+-		api->EndSession(
+-		        (WINTUN_SESSION_HANDLE)tunnel->tun_session);
++		api->EndSession((WINTUN_SESSION_HANDLE)tunnel->tun_session);
+ 		tunnel->tun_session = NULL;
+ 	}
+ 
+-	/* Unblock pool_pop waiters */
+ 	pool_poison(&tunnel->pty_to_ssl_pool);
+ 	pool_poison(&tunnel->ssl_to_pty_pool);
+ 
+-	/* Unblock threads still waiting on semaphores */
+ 	SEM_POST(&sem_ppp_ready);
+ 	SEM_POST(&sem_ppp_ready);
+ 	SEM_POST(&sem_if_config);
+@@ -545,12 +837,25 @@ int io_loop(struct tunnel *tunnel)
  	pthread_join(tun_read_thr, NULL);
  	pthread_join(tun_write_thr, NULL);
  	pthread_join(if_config_thr, NULL);
 +	pthread_join(keepalive_thr, NULL);
++
++	/* Now safe to free SSL handle and close socket with zero concurrent readers/writers */
++	if (tunnel->ssl_handle) {
++		SSL_shutdown(tunnel->ssl_handle);
++		SSL_free(tunnel->ssl_handle);
++		tunnel->ssl_handle = NULL;
++	}
++	if (tunnel->ssl_socket >= 0) {
++		closesocket((SOCKET)tunnel->ssl_socket);
++		tunnel->ssl_socket = -1;
++	}
  
  	log_info("I/O threads stopped.\n");
  
+ err_cleanup:
+ 	destroy_ppp_packet_pool(&tunnel->ssl_to_pty_pool);
+ 	destroy_ppp_packet_pool(&tunnel->pty_to_ssl_pool);
++	pkt_cache_destroy();
+ 
+ 	SEM_DESTROY(&sem_ppp_ready);
+ 	SEM_DESTROY(&sem_if_config);
 diff --git a/src/main.c b/src/main.c
-index f537c12..2006a3d 100644
+index f537c12..2f3b88e 100644
 --- a/src/main.c
 +++ b/src/main.c
-@@ -815,9 +815,13 @@ int main(int argc, char *argv[])
- 		ret = run_tunnel(&cfg);
- 		if (ret == 0)
- 			ret = EXIT_SUCCESS;
+@@ -811,13 +811,52 @@ int main(int argc, char *argv[])
+ 		}
+ 	}
+ 
+-	do {
+-		ret = run_tunnel(&cfg);
+-		if (ret == 0)
+-			ret = EXIT_SUCCESS;
 -		if ((cfg.persistent > 0) && (get_sig_received() == 0))
-+		if ((cfg.persistent > 0) && (get_sig_received() == 0)
-+		    && (ret == EXIT_SUCCESS)) {
-+			log_info("Tunnel ended; reconnecting in %u seconds.\n", cfg.persistent);
- 			sleep(cfg.persistent);
+-			sleep(cfg.persistent);
 -	} while ((get_sig_received() == 0) && (cfg.persistent != 0));
-+		}
-+	} while ((get_sig_received() == 0) && (cfg.persistent != 0)
-+	         && (ret == EXIT_SUCCESS));
++	{
++		unsigned int retry_delay = cfg.persistent;
++		unsigned int consecutive_failures = 0;
++		int has_connected_once = 0;
++
++		do {
++			int tunnel_ret = run_tunnel(&cfg);
++			int should_retry = 0;
++
++			if (tunnel_ret == 0) {
++				ret = EXIT_SUCCESS;
++				has_connected_once = 1;
++				consecutive_failures = 0;
++				retry_delay = cfg.persistent;
++				should_retry = (cfg.persistent > 0) && (get_sig_received() == 0);
++			} else if (has_connected_once && cfg.persistent > 0 &&
++			           get_sig_received() == 0 && consecutive_failures < 8 &&
++			           (tunnel_ret == OFV_EXIT_DNS_FAILED ||
++			            tunnel_ret == OFV_EXIT_TCP_FAILED ||
++			            tunnel_ret == OFV_EXIT_TLS_FAILED ||
++			            tunnel_ret == OFV_EXIT_TUNNEL_FAILED ||
++			            tunnel_ret == OFV_EXIT_ALLOC_DENIED)) {
++				/* Retry transient network/tunnel drops after prior UP; never retry auth/cert/config */
++				ret = tunnel_ret;
++				consecutive_failures++;
++				retry_delay = consecutive_failures == 1 ? cfg.persistent : retry_delay * 2;
++				if (retry_delay < 3)
++					retry_delay = 3;
++				if (retry_delay > 30)
++					retry_delay = 30;
++				should_retry = 1;
++			} else {
++				ret = tunnel_ret;
++				should_retry = 0;
++			}
++
++			if (!should_retry)
++				break;
++
++			log_info("Tunnel ended; reconnecting in %u seconds.\n", retry_delay);
++			for (unsigned int elapsed = 0;
++			     elapsed < retry_delay && get_sig_received() == 0;
++			     elapsed++)
++				sleep(1);
++		} while ((get_sig_received() == 0) && (cfg.persistent != 0));
++	}
  
  	goto exit;
  
 diff --git a/src/ppp.c b/src/ppp.c
-index 3184cff..9d72337 100644
+index 3184cff..f937161 100644
 --- a/src/ppp.c
 +++ b/src/ppp.c
-@@ -84,6 +84,20 @@ static int build_echo_reply(uint8_t id, uint32_t magic,
+@@ -84,6 +84,27 @@ static int build_echo_reply(uint8_t id, uint32_t magic,
  	return 0;
  }
  
@@ -382,29 +1123,136 @@ index 3184cff..9d72337 100644
 +	                            out_data, out_len);
 +}
 +
++int ppp_build_term_request(uint8_t id,
++                           uint8_t **out_data, size_t *out_len)
++{
++	return build_control_packet(PPP_PROTO_LCP, PPP_CODE_TERM_REQ, id,
++	                            NULL, 0, out_data, out_len);
++}
++
  void ppp_init(struct ppp_context *ctx)
  {
  	memset(ctx, 0, sizeof(*ctx));
+@@ -318,8 +339,8 @@ static int handle_lcp(struct ppp_context *ctx,
+ 		       ? PPP_RET_ERROR : PPP_RET_OK;
+ 
+ 	case PPP_CODE_ECHO_REP:
+-		/* Just ignore echo replies */
+-		return PPP_RET_OK;
++		ctx->echo_replies++;
++		return PPP_RET_ECHO_REPLY;
+ 
+ 	case PPP_CODE_CODE_REJ:
+ 	case PPP_CODE_PROTO_REJ:
+@@ -434,15 +455,19 @@ static int handle_ipcp(struct ppp_context *ctx,
+ 		memcpy(&ipcp_opts[off], &ctx->local_ip, 4);
+ 		off += 4;
+ 
+-		ipcp_opts[off++] = IPCP_OPT_DNS_PRI;
+-		ipcp_opts[off++] = 6;
+-		memcpy(&ipcp_opts[off], &ctx->dns_primary, 4);
+-		off += 4;
++		if (!ctx->dns_pri_rejected) {
++			ipcp_opts[off++] = IPCP_OPT_DNS_PRI;
++			ipcp_opts[off++] = 6;
++			memcpy(&ipcp_opts[off], &ctx->dns_primary, 4);
++			off += 4;
++		}
+ 
+-		ipcp_opts[off++] = IPCP_OPT_DNS_SEC;
+-		ipcp_opts[off++] = 6;
+-		memcpy(&ipcp_opts[off], &ctx->dns_secondary, 4);
+-		off += 4;
++		if (!ctx->dns_sec_rejected) {
++			ipcp_opts[off++] = IPCP_OPT_DNS_SEC;
++			ipcp_opts[off++] = 6;
++			memcpy(&ipcp_opts[off], &ctx->dns_secondary, 4);
++			off += 4;
++		}
+ 
+ 		return build_control_packet(PPP_PROTO_IPCP,
+ 		                            PPP_CODE_CONF_REQ,
+@@ -462,8 +487,6 @@ static int handle_ipcp(struct ppp_context *ctx,
+ 		uint8_t ipcp_opts[18];
+ 		size_t off = 0;
+ 		int ip_rejected = 0;
+-		int dns_pri_rejected = 0;
+-		int dns_sec_rejected = 0;
+ 		size_t pos = 0;
+ 
+ 		/* Determine which options were rejected */
+@@ -480,9 +503,9 @@ static int handle_ipcp(struct ppp_context *ctx,
+ 			if (opt_type == IPCP_OPT_IP_ADDR)
+ 				ip_rejected = 1;
+ 			else if (opt_type == IPCP_OPT_DNS_PRI)
+-				dns_pri_rejected = 1;
++				ctx->dns_pri_rejected = 1;
+ 			else if (opt_type == IPCP_OPT_DNS_SEC)
+-				dns_sec_rejected = 1;
++				ctx->dns_sec_rejected = 1;
+ 
+ 			pos += opt_len_val;
+ 		}
+@@ -494,13 +517,13 @@ static int handle_ipcp(struct ppp_context *ctx,
+ 			memcpy(&ipcp_opts[off], &ctx->local_ip, 4);
+ 			off += 4;
+ 		}
+-		if (!dns_pri_rejected) {
++		if (!ctx->dns_pri_rejected) {
+ 			ipcp_opts[off++] = IPCP_OPT_DNS_PRI;
+ 			ipcp_opts[off++] = 6;
+ 			memcpy(&ipcp_opts[off], &ctx->dns_primary, 4);
+ 			off += 4;
+ 		}
+-		if (!dns_sec_rejected) {
++		if (!ctx->dns_sec_rejected) {
+ 			ipcp_opts[off++] = IPCP_OPT_DNS_SEC;
+ 			ipcp_opts[off++] = 6;
+ 			memcpy(&ipcp_opts[off], &ctx->dns_secondary, 4);
 diff --git a/src/ppp.h b/src/ppp.h
-index 1b72476..ac598a2 100644
+index 1b72476..44e7cf1 100644
 --- a/src/ppp.h
 +++ b/src/ppp.h
-@@ -103,6 +103,13 @@ void ppp_init(struct ppp_context *ctx);
+@@ -65,6 +65,7 @@ enum ppp_state {
+ #define PPP_RET_OK           0   /* Processed, may have response */
+ #define PPP_RET_IP_PACKET    1   /* Extracted an IP data packet */
+ #define PPP_RET_NEGOTIATE    2   /* Negotiation complete (IPCP open) */
++#define PPP_RET_ECHO_REPLY   3   /* Received peer LCP Echo-Reply */
+ #define PPP_RET_TERMINATED  -1   /* Peer requested termination */
+ #define PPP_RET_ERROR       -2   /* Protocol error */
+ 
+@@ -79,7 +80,10 @@ struct ppp_context {
+ 	uint32_t peer_ip;            /* Peer IP (network order) */
+ 	uint32_t dns_primary;        /* Primary DNS (network order) */
+ 	uint32_t dns_secondary;      /* Secondary DNS (network order) */
++	int dns_pri_rejected;        /* Peer rejected Primary DNS option */
++	int dns_sec_rejected;        /* Peer rejected Secondary DNS option */
+ 	int negotiation_complete;    /* Non-zero when IPCP is open */
++	unsigned int echo_replies;   /* Count of peer LCP Echo-Replies */
+ };
+ 
+ /*
+@@ -103,6 +107,18 @@ void ppp_init(struct ppp_context *ctx);
  int ppp_start_negotiation(struct ppp_context *ctx,
                            uint8_t **out_data, size_t *out_len);
  
 +/*
 + * Build an LCP Echo-Request used to keep NAT and FortiGate sessions alive.
-+ * The caller supplies a monotonically changing identifier and local magic.
 + */
 +int ppp_build_echo_request(uint8_t id, uint32_t magic,
++                           uint8_t **out_data, size_t *out_len);
++
++/*
++ * Build an LCP Terminate-Request for clean teardown.
++ */
++int ppp_build_term_request(uint8_t id,
 +                           uint8_t **out_data, size_t *out_len);
 +
  /*
   * Process an incoming PPP packet from the gateway.
   *
 diff --git a/src/tunnel_win.c b/src/tunnel_win.c
-index 79db153..cf341a3 100644
+index 7ef3f7e..7c6e7ca 100644
 --- a/src/tunnel_win.c
 +++ b/src/tunnel_win.c
 @@ -34,6 +34,7 @@
@@ -415,26 +1263,31 @@ index 79db153..cf341a3 100644
  
  #include <openssl/err.h>
  #include <openssl/x509v3.h>
-@@ -196,6 +197,18 @@ static int tcp_connect(struct tunnel *tunnel)
+@@ -201,6 +202,23 @@ static int tcp_connect(struct tunnel *tunnel)
  		closesocket(sock);
  		return -1;
  	}
 +	{
-+		struct tcp_keepalive keepalive = { 1, 30000, 10000 };
++		int buf_sz = 256 * 1024;
++		struct tcp_keepalive keepalive = { 1, 15000, 5000 };
 +		DWORD bytes_returned = 0;
 +
++		(void)setsockopt(sock, SOL_SOCKET, SO_SNDBUF,
++		                 (const char *)&buf_sz, sizeof(buf_sz));
++		(void)setsockopt(sock, SOL_SOCKET, SO_RCVBUF,
++		                 (const char *)&buf_sz, sizeof(buf_sz));
 +		if (WSAIoctl(sock, SIO_KEEPALIVE_VALS,
 +		             &keepalive, sizeof(keepalive),
 +		             NULL, 0, &bytes_returned, NULL, NULL) == SOCKET_ERROR)
 +			log_warn("Could not configure TCP keepalive (error %d).\n",
 +			         WSAGetLastError());
 +		else
-+			log_debug("TCP keepalive enabled (idle 30s, interval 10s).\n");
++			log_info("TCP keepalive enabled: idle=15s, interval=5s.\n");
 +	}
  
  	tunnel->ssl_socket = (int)sock;
  	return 0;
-@@ -594,7 +607,7 @@ int run_tunnel(struct vpn_config *config)
+@@ -605,13 +623,21 @@ int run_tunnel(struct vpn_config *config)
  	/* Step 6: I/O loop (PPP negotiation + packet forwarding) */
  	event_emit("state_change", "\"state\":\"connected\"");
  	log_debug("Starting IO through the tunnel\n");
@@ -443,24 +1296,43 @@ index 79db153..cf341a3 100644
  
  	event_emit("state_change", "\"state\":\"disconnecting\"");
  	log_debug("Disconnecting\n");
+-	if (tunnel.state == STATE_UP)
+-		if (tunnel.on_ppp_if_down != NULL)
+-			tunnel.on_ppp_if_down(&tunnel);
++	{
++		int ever_up = (tunnel.state == STATE_UP);
++
++		if (ever_up)
++			if (tunnel.on_ppp_if_down != NULL)
++				tunnel.on_ppp_if_down(&tunnel);
++		if (ever_up && get_sig_received() == 0)
++			ret = 0;
++		else if (!ever_up && ret == 0)
++			ret = OFV_EXIT_TUNNEL_FAILED;
++	}
+ 
+ 	tunnel.state = STATE_DISCONNECTING;
+ 
 diff --git a/tests/test_ppp.c b/tests/test_ppp.c
-index f6db4b4..d725090 100644
+index f6db4b4..cf420d0 100644
 --- a/tests/test_ppp.c
 +++ b/tests/test_ppp.c
-@@ -367,6 +367,33 @@ static void test_lcp_echo(void)
+@@ -367,6 +367,45 @@ static void test_lcp_echo(void)
  	PASS();
  }
  
 +/*
-+ * Test: Build a client-initiated LCP Echo-Request for tunnel keepalive.
++ * Test: Build client LCP Echo-Request and verify Echo-Reply detection.
 + */
 +static void test_build_lcp_echo_request(void)
 +{
-+	uint8_t *request;
-+	size_t request_len;
++	struct ppp_context ctx;
++	uint8_t *request = NULL, *response = NULL, *ip_payload = NULL;
++	size_t request_len = 0, resp_len = 0, ip_len = 0;
 +	int ret;
 +
-+	TEST("build client LCP Echo-Request");
++	TEST("build client LCP Echo-Request and handle Echo-Reply");
++	ppp_init(&ctx);
 +	ret = ppp_build_echo_request(0x2a, 0x12345678,
 +	                             &request, &request_len);
 +	ASSERT(ret == 0, "should return 0");
@@ -473,15 +1345,25 @@ index f6db4b4..d725090 100644
 +	ASSERT(request[6] == 0x12 && request[7] == 0x34 &&
 +	       request[8] == 0x56 && request[9] == 0x78,
 +	       "magic number should be encoded in network order");
-+
 +	free(request);
++
++	{
++		uint8_t echo_rep[] = {
++			0xc0, 0x21, PPP_CODE_ECHO_REP, 0x2a, 0x00, 0x08,
++			0x12, 0x34, 0x56, 0x78
++		};
++		ret = ppp_process_incoming(&ctx, echo_rep, sizeof(echo_rep),
++		                           &response, &resp_len, &ip_payload, &ip_len);
++		ASSERT(ret == PPP_RET_ECHO_REPLY, "should return PPP_RET_ECHO_REPLY");
++		ASSERT(ctx.echo_replies == 1, "should increment echo_replies");
++	}
 +	PASS();
 +}
 +
  /*
   * Test: LCP Terminate-Request generates Terminate-Ack.
   */
-@@ -527,6 +554,7 @@ int main(void)
+@@ -527,6 +566,7 @@ int main(void)
  	test_ipcp_ack_completes();
  	test_ip_packet_extraction();
  	test_ip_encapsulation();

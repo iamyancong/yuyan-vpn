@@ -12,6 +12,8 @@ const REQUIRED_PATCH_MARKERS = [
   'TCP keepalive enabled',
   'PPP keepalive confirmed',
   'TLS transport ended while',
+  'macOS native utun reactor started',
+  'YUYAN_UTUN_UP',
 ];
 
 const ARCHITECTURE_POLICIES = {

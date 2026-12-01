@@ -215,6 +215,8 @@ jobs:
           grep -q 'Legacy FortiOS VPN configuration accepted' "$STRINGS_PATH"
           grep -q 'Tunnel ended; reconnecting' "$STRINGS_PATH"
           grep -q 'Sent LCP Echo-Request keepalive' "$STRINGS_PATH"
+          grep -q 'PPP keepalive timeout' "$STRINGS_PATH"
+          grep -q 'TCP keepalive enabled' "$STRINGS_PATH"
           grep -q 'I/O stopped unexpectedly' "$STRINGS_PATH"
           ldd "$OUTPUT_DIR/openfortivpn.exe" | tee "$OUTPUT_DIR/openfortivpn-runtime-dependencies.txt"
           if grep -q 'not found' "$OUTPUT_DIR/openfortivpn-runtime-dependencies.txt"; then
@@ -380,6 +382,8 @@ jobs:
           grep -a -q 'TCP keepalive enabled' "$OPENFORTIVPN"
           grep -a -q 'PPP keepalive confirmed' "$OPENFORTIVPN"
           grep -a -q 'TLS transport ended while' "$OPENFORTIVPN"
+          grep -a -q 'macOS native utun reactor started' "$OPENFORTIVPN"
+          grep -a -q 'YUYAN_UTUN_UP' "$OPENFORTIVPN"
           for binary in "$OPENFORTIVPN" "$ZJU_CONNECT"; do
             test -x "$binary"
             file "$binary" | grep -q '${{ matrix.expected_arch }}'

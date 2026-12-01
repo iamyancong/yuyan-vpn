@@ -1,6 +1,10 @@
 #[cfg(target_os = "macos")]
+use super::macos_events::{spawn_network_event_watcher, SystemNetworkEvent};
+#[cfg(target_os = "macos")]
 use super::network_guard::pin_mihomo_interface;
-use super::network_guard::{follow_mihomo_interface, restore_mihomo_interface};
+use super::network_guard::{
+    extract_proxy_tun_interface, follow_mihomo_interface, restore_mihomo_interface,
+};
 #[cfg(target_os = "macos")]
 use super::resolve_macos_sidecar;
 use super::{
@@ -15,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, Mutex};
 
 #[cfg(target_os = "macos")]
 const EXPECTED_MACOS_OPENFORTIVPN_VERSION: &str = "1.24.1";
@@ -83,8 +87,11 @@ enum GatewayRouteOutcome {
     Unchanged,
     /** 目标是 Mihomo Fake-IP，必须保留 TUN 接管完成域名映射。 */
     ProxyManaged,
-    /** App 新增了主机路由，断开时只删除该数值地址。 */
-    Added(String),
+    /** App 新增了主机路由，断开时只删除该数值地址；若原路由经过第三方 TUN 代理一并记录。 */
+    Added {
+        target: String,
+        bypassed_tun: Option<String>,
+    },
 }
 
 /** 判断接口是否可作为公网物理出口，排除 PPP 与各类 TUN 虚拟接口。 */
@@ -197,12 +204,30 @@ async fn run_sudo_command(
         .map_err(|error| format!("等待 {program} 执行失败: {error}"))
 }
 
-/** 优先按本次受管 sidecar 的独立进程组结束 sudo、VPN 引擎及其 PPP 子进程。 */
+/** 优先按本次受管 sidecar 的独立进程组结束 sudo、VPN 引擎及其子进程。 */
 async fn terminate_managed_process_group(sudo_password: &str, process_id: u32) {
     let process_group = format!("-{process_id}");
     let _ = run_sudo_command(sudo_password, "kill", &["-TERM", &process_group]).await;
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     let _ = run_sudo_command(sudo_password, "kill", &["-KILL", &process_group]).await;
+}
+
+/** 仅向本次受管进程组内的 openfortivpn 发送 SIGUSR1，触发毫秒级快速重连而不终止 sudo。 */
+#[cfg(target_os = "macos")]
+async fn request_fast_reconnect(sudo_password: &str, process_id: Option<u32>) {
+    if let Some(pid) = process_id {
+        let pgrp = pid.to_string();
+        let output = run_sudo_command(
+            sudo_password,
+            "pkill",
+            &["-USR1", "-g", &pgrp, "-x", "openfortivpn"],
+        )
+        .await;
+        if output.is_ok_and(|res| res.status.success()) {
+            return;
+        }
+    }
+    let _ = run_sudo_command(sudo_password, "pkill", &["-USR1", "-x", "openfortivpn"]).await;
 }
 
 /** 使用 sudo 执行需要额外标准输入的系统命令。 */
@@ -524,6 +549,7 @@ async fn ensure_gateway_route(
     }
 
     let destination = destination.to_string();
+    let bypassed_tun = extract_proxy_tun_interface(&current_text);
 
     // 只替换已存在的同地址主机路由；命中的是网段路由（如 Mihomo TUN 分片）时不得删除。
     if is_host_route_for(&current_text, &destination) {
@@ -562,7 +588,10 @@ async fn ensure_gateway_route(
         return Err("北京 VPN 网关主机路由未指向当前物理出口".to_string());
     }
 
-    Ok(GatewayRouteOutcome::Added(destination))
+    Ok(GatewayRouteOutcome::Added {
+        target: destination,
+        bypassed_tun,
+    })
 }
 
 /**
@@ -661,33 +690,135 @@ fn emit_status(
     );
 }
 
+/** 从引擎结构化日志解析出的 macOS 原生 utun 生命周期与致命错误事件。 */
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FortinetTunnelEvent {
+    Up {
+        interface: String,
+        ip: String,
+    },
+    Down {
+        interface: String,
+        reason: String,
+    },
+    FatalError(String),
+}
+
+/** 从 `YUYAN_UTUN_UP iface=... ip=...` 行解析原生 utun 接口名和虚拟 IPv4。 */
+fn parse_utun_up_event(text: &str) -> Option<(String, String)> {
+    let (_, payload) = text.split_once("YUYAN_UTUN_UP ")?;
+    let mut interface = None;
+    let mut ip = None;
+    for token in payload.split_whitespace() {
+        if let Some(value) = token.strip_prefix("iface=") {
+            interface = Some(value.to_string());
+        } else if let Some(value) = token.strip_prefix("ip=") {
+            ip = Some(value.to_string());
+        }
+    }
+    match (interface, ip) {
+        (Some(interface), Some(ip))
+            if interface.starts_with("utun")
+                && ip.parse::<std::net::Ipv4Addr>().is_ok()
+                && ip != "0.0.0.0" =>
+        {
+            Some((interface, ip))
+        }
+        _ => None,
+    }
+}
+
+/** 从 `YUYAN_UTUN_DOWN iface=... reason=...` 行解析隧道停止信号。 */
+fn parse_utun_down_event(text: &str) -> Option<(String, String)> {
+    let (_, payload) = text.split_once("YUYAN_UTUN_DOWN ")?;
+    let mut interface = None;
+    let mut reason = "unknown".to_string();
+    for token in payload.split_whitespace() {
+        if let Some(value) = token.strip_prefix("iface=") {
+            interface = Some(value.to_string());
+        } else if let Some(value) = token.strip_prefix("reason=") {
+            reason = value.to_string();
+        }
+    }
+    interface.map(|iface| (iface, reason))
+}
+
+/** 识别不可重试的引擎致命错误，避免进入无意义的 75 秒空转或重试循环。 */
+fn detect_fatal_engine_error(text: &str) -> Option<&'static str> {
+    if text.contains("An error was detected in processing the options given") {
+        return Some("系统 pppd 参数解析冲突（请检查 /etc/ppp/options 或升级至原生 utun 引擎）");
+    }
+    if text.contains("Failed to create macOS utun interface") {
+        return Some("无法创建 macOS 原生 utun 虚拟网卡，请确认管理员权限与系统网络状态");
+    }
+    if text.contains("Could not authenticate to gateway") {
+        return Some("北京服务器 VPN 账号或密码认证失败，请核对凭据后重试");
+    }
+    if text.contains("Could not get VPN configuration") {
+        return Some("无法获取 FortiGate VPN 配置，请检查日志中的 HTTP 状态码");
+    }
+    if text.contains("certificate digest is not in the local whitelist") {
+        return Some("北京 VPN 网关证书摘要不在白名单中，请检查网络劫持或更新证书指纹");
+    }
+    None
+}
+
 /** 单次引擎运行期间从日志提取的连接进度信号，用于判断失败后能否安全自动重试。 */
 #[derive(Default)]
 struct FortinetAttemptSignals {
     authenticated: AtomicBool,
     tunnel_up: AtomicBool,
+    fatal_error: AtomicBool,
+    fatal_message: std::sync::Mutex<Option<String>>,
 }
 
 impl FortinetAttemptSignals {
-    /** 识别认证成功与隧道建立的关键日志行。 */
+    /** 识别认证成功、隧道建立与致命不可重试错误的关键日志行。 */
     fn record(&self, text: &str) {
         if text.contains("Authenticated.") || text.contains("Remote gateway has allocated a VPN") {
             self.authenticated.store(true, Ordering::Relaxed);
         }
-        if text.contains("Tunnel is up and running") {
+        if text.contains("Tunnel is up and running") || text.contains("YUYAN_UTUN_UP ") {
             self.tunnel_up.store(true, Ordering::Relaxed);
         }
+        if let Some(message) = detect_fatal_engine_error(text) {
+            self.fatal_error.store(true, Ordering::Relaxed);
+            if let Ok(mut guard) = self.fatal_message.lock() {
+                if guard.is_none() {
+                    *guard = Some(message.to_string());
+                }
+            }
+        }
+    }
+
+    /** 读取本次运行捕获的首条致命错误说明。 */
+    fn take_fatal_message(&self) -> Option<String> {
+        self.fatal_message
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
     }
 }
 
-/** 读取并转发 openfortivpn 的单路日志，同时记录连接进度信号。 */
-async fn forward_logs<R>(reader: R, app_handle: AppHandle, signals: Arc<FortinetAttemptSignals>)
-where
+/** 读取并转发 openfortivpn 的单路日志，同时投递结构化隧道生命周期事件。 */
+async fn forward_logs<R>(
+    reader: R,
+    app_handle: AppHandle,
+    signals: Arc<FortinetAttemptSignals>,
+    event_tx: mpsc::UnboundedSender<FortinetTunnelEvent>,
+) where
     R: tokio::io::AsyncRead + Unpin,
 {
     let mut lines = BufReader::new(reader).lines();
     while let Ok(Some(text)) = lines.next_line().await {
         signals.record(&text);
+        if let Some((interface, ip)) = parse_utun_up_event(&text) {
+            let _ = event_tx.send(FortinetTunnelEvent::Up { interface, ip });
+        } else if let Some((interface, reason)) = parse_utun_down_event(&text) {
+            let _ = event_tx.send(FortinetTunnelEvent::Down { interface, reason });
+        } else if let Some(fatal_message) = detect_fatal_engine_error(&text) {
+            let _ = event_tx.send(FortinetTunnelEvent::FatalError(fatal_message.to_string()));
+        }
         emit_vpn_log(&app_handle, VpnType::Fortinet, text);
     }
 }
@@ -700,7 +831,7 @@ struct FortinetEngineLaunch {
     config_path: std::path::PathBuf,
 }
 
-/** 写入一次性配置并拉起 openfortivpn；任一步失败时回收本次进程与临时配置。 */
+/** 写入一次性配置并拉起 openfortivpn；清理代理环境变量避免第三方代理劫持隧道握手。 */
 async fn launch_fortinet_engine(
     openfortivpn_bin: &std::path::Path,
     host: &str,
@@ -726,6 +857,19 @@ async fn launch_fortinet_engine(
         .arg("-S")
         .arg("-p")
         .arg("")
+        .arg("/usr/bin/env")
+        .arg("-u")
+        .arg("http_proxy")
+        .arg("-u")
+        .arg("https_proxy")
+        .arg("-u")
+        .arg("all_proxy")
+        .arg("-u")
+        .arg("HTTP_PROXY")
+        .arg("-u")
+        .arg("HTTPS_PROXY")
+        .arg("-u")
+        .arg("ALL_PROXY")
         .arg(openfortivpn_bin)
         .arg("-c")
         .arg(&config_path)
@@ -734,8 +878,14 @@ async fn launch_fortinet_engine(
         .arg("--pppd-no-peerdns")
         .arg("--persistent=3")
         .arg("--min-tls=1.0")
-        .arg("--cipher-list=DHE-RSA-AES256-SHA:@SECLEVEL=0")
+        .arg("--cipher-list=DHE-RSA-AES128-SHA:DHE-RSA-AES256-SHA:@SECLEVEL=0")
         .arg("-v")
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .env_remove("all_proxy")
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("ALL_PROXY")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -805,7 +955,7 @@ fn schedule_config_removal(
     });
 }
 
-/** 等待本次 openfortivpn 创建或重建 PPP 接口并取得有效 IPv4。 */
+/** 等待本次 openfortivpn 创建或重建传统 PPP 接口并取得有效 IPv4（兼容回退路径）。 */
 async fn wait_for_ppp_readiness(
     existing_ppp_interfaces: &HashSet<String>,
     manager: &Arc<Mutex<VpnManagerInner>>,
@@ -828,113 +978,172 @@ async fn wait_for_ppp_readiness(
                 return Some((interface_name.clone(), assigned_ip));
             }
         }
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
 }
 
-/** 等待本次新建的 PPP 接口，安装路由，并在隧道重建后重复恢复分流状态。 */
+/** 隧道就绪等待结果：区分原生 utun/PPP 成功就绪、不可重试致命错误与外部中止。 */
+#[cfg(target_os = "macos")]
+enum TunnelReadiness {
+    Ready { interface: String, ip: String },
+    Fatal(String),
+    Aborted,
+}
+
+/** 统一回收 Fortinet 异常退出路径的进程、网关主机路由与代理出口配置，杜绝资源泄漏。 */
+#[cfg(target_os = "macos")]
+async fn cleanup_fortinet_error_resources(
+    sudo_password: &str,
+    manager: &Arc<Mutex<VpnManagerInner>>,
+    app_handle: &AppHandle,
+    error: impl Into<String>,
+    only_if_connecting: bool,
+) {
+    let error = error.into();
+    let (process_id, gateway_target, mihomo_state) = {
+        let mut inner = manager.lock().await;
+        if only_if_connecting && inner.fortinet_status != VpnStatus::Connecting {
+            return;
+        }
+        if matches!(
+            inner.fortinet_status,
+            VpnStatus::Disconnected | VpnStatus::Disconnecting
+        ) {
+            return;
+        }
+        inner.fortinet_status = VpnStatus::Error;
+        inner.fortinet_ip = None;
+        inner.fortinet_start_time = None;
+        (
+            inner.fortinet_child.as_ref().and_then(|child| child.id()),
+            inner.fortinet_gateway_host.take(),
+            inner.fortinet_mihomo_state.take(),
+        )
+    };
+
+    emit_vpn_log(app_handle, VpnType::Fortinet, error.clone());
+    emit_status(app_handle, VpnStatus::Error, error, None);
+    if let Some(process_id) = process_id {
+        terminate_managed_process_group(sudo_password, process_id).await;
+    } else {
+        let _ = run_sudo_command(sudo_password, "killall", &["openfortivpn"]).await;
+    }
+    if let Some(gateway_target) = gateway_target {
+        remove_gateway_route(sudo_password, &gateway_target).await;
+    }
+    restore_mihomo_interface(mihomo_state).await;
+}
+
+/** 优先消费原生 utun 结构化就绪/致命事件，同时保留传统 PPP 接口探测兜底。 */
+#[cfg(target_os = "macos")]
+async fn wait_for_tunnel_readiness(
+    existing_ppp_interfaces: &HashSet<String>,
+    event_rx: &mut mpsc::UnboundedReceiver<FortinetTunnelEvent>,
+    manager: &Arc<Mutex<VpnManagerInner>>,
+) -> TunnelReadiness {
+    let ppp_fut = wait_for_ppp_readiness(existing_ppp_interfaces, manager);
+    tokio::pin!(ppp_fut);
+    loop {
+        tokio::select! {
+            maybe_event = event_rx.recv() => {
+                match maybe_event {
+                    Some(FortinetTunnelEvent::Up { interface, ip }) => {
+                        return TunnelReadiness::Ready { interface, ip };
+                    }
+                    Some(FortinetTunnelEvent::FatalError(message)) => {
+                        return TunnelReadiness::Fatal(message);
+                    }
+                    Some(FortinetTunnelEvent::Down { .. }) => {
+                        // 忽略重连前残留的旧下线事件，继续等待新隧道建立。
+                    }
+                    None => return TunnelReadiness::Aborted,
+                }
+            }
+            ppp_ready = &mut ppp_fut => {
+                return match ppp_ready {
+                    Some((interface, ip)) => TunnelReadiness::Ready { interface, ip },
+                    None => TunnelReadiness::Aborted,
+                };
+            }
+        }
+    }
+}
+
+/** 基于原生 utun 事件 + macOS PF_ROUTE / 休眠时钟事件维护分流路由与快速自愈。 */
+#[cfg(target_os = "macos")]
 async fn maintain_split_network(
     sudo_password: String,
     existing_ppp_interfaces: HashSet<String>,
     custom_routes: Vec<String>,
     mut primary_network: PrimaryNetworkState,
     gateway_host: String,
+    mut event_rx: mpsc::UnboundedReceiver<FortinetTunnelEvent>,
     manager: Arc<Mutex<VpnManagerInner>>,
     app_handle: AppHandle,
 ) {
     let mut has_connected = false;
+    let mut net_event_rx = spawn_network_event_watcher();
+    let mut net_events_open = true;
 
     loop {
         let readiness = tokio::time::timeout(
             std::time::Duration::from_secs(75),
-            wait_for_ppp_readiness(&existing_ppp_interfaces, &manager),
+            wait_for_tunnel_readiness(&existing_ppp_interfaces, &mut event_rx, &manager),
         )
         .await;
 
         let (interface_name, assigned_ip) = match readiness {
-            Ok(Some(readiness)) => readiness,
-            Ok(None) => return,
+            Ok(TunnelReadiness::Ready { interface, ip }) => (interface, ip),
+            Ok(TunnelReadiness::Fatal(message)) => {
+                cleanup_fortinet_error_resources(&sudo_password, &manager, &app_handle, message, false)
+                    .await;
+                return;
+            }
+            Ok(TunnelReadiness::Aborted) => return,
             Err(_) => {
-                let (process_id, gateway_target, mihomo_state) = {
-                    let mut inner = manager.lock().await;
-                    if inner.fortinet_status != VpnStatus::Connecting {
-                        return;
-                    }
-                    inner.fortinet_status = VpnStatus::Error;
-                    inner.fortinet_ip = None;
-                    inner.fortinet_start_time = None;
-                    (
-                        inner.fortinet_child.as_ref().and_then(|child| child.id()),
-                        inner.fortinet_gateway_host.take(),
-                        inner.fortinet_mihomo_state.take(),
-                    )
-                };
-
                 let error = if has_connected {
                     "北京服务器 VPN 隧道中断后在 75 秒内未恢复，已终止连接并恢复公网"
                 } else {
-                    "北京服务器 VPN 在 75 秒内未建立 PPP 通道，已终止连接并恢复公网"
+                    "北京服务器 VPN 在 75 秒内未建立隧道，已终止连接并恢复公网"
                 };
-                emit_vpn_log(&app_handle, VpnType::Fortinet, error);
-                emit_status(&app_handle, VpnStatus::Error, error, None);
-                if let Some(process_id) = process_id {
-                    terminate_managed_process_group(&sudo_password, process_id).await;
-                } else {
-                    let _ = run_sudo_command(&sudo_password, "killall", &["openfortivpn"]).await;
-                }
-                if let Some(gateway_target) = gateway_target {
-                    remove_gateway_route(&sudo_password, &gateway_target).await;
-                }
-                restore_mihomo_interface(mihomo_state).await;
+                cleanup_fortinet_error_resources(&sudo_password, &manager, &app_handle, error, true)
+                    .await;
                 return;
             }
         };
 
-        if let Err(error) =
-            repair_primary_network(&sudo_password, &interface_name, &primary_network).await
-        {
-            let process_id = {
-                let mut inner = manager.lock().await;
-                inner.fortinet_status = VpnStatus::Error;
-                inner.fortinet_ip = None;
-                inner.fortinet_start_time = None;
-                inner.fortinet_child.as_ref().and_then(|child| child.id())
-            };
-            if let Some(process_id) = process_id {
-                terminate_managed_process_group(&sudo_password, process_id).await;
-            } else {
-                let _ = run_sudo_command(&sudo_password, "killall", &["openfortivpn"]).await;
+        let is_legacy_ppp = interface_name.starts_with("ppp");
+        if is_legacy_ppp {
+            if let Err(error) =
+                repair_primary_network(&sudo_password, &interface_name, &primary_network).await
+            {
+                cleanup_fortinet_error_resources(&sudo_password, &manager, &app_handle, error, false)
+                    .await;
+                return;
             }
-            emit_vpn_log(&app_handle, VpnType::Fortinet, error.clone());
-            emit_status(&app_handle, VpnStatus::Error, error, None);
-            return;
         }
 
         if let Err(error) =
             install_split_routes(&sudo_password, &custom_routes, &interface_name).await
         {
-            let process_id = {
-                let mut inner = manager.lock().await;
-                inner.fortinet_status = VpnStatus::Error;
-                inner.fortinet_ip = None;
-                inner.fortinet_start_time = None;
-                inner.fortinet_child.as_ref().and_then(|child| child.id())
-            };
-            if let Some(process_id) = process_id {
-                terminate_managed_process_group(&sudo_password, process_id).await;
-            } else {
-                let _ = run_sudo_command(&sudo_password, "killall", &["openfortivpn"]).await;
-            }
-            emit_vpn_log(&app_handle, VpnType::Fortinet, error.clone());
-            emit_status(&app_handle, VpnStatus::Error, error, None);
+            cleanup_fortinet_error_resources(&sudo_password, &manager, &app_handle, error, false)
+                .await;
             return;
         }
+
+        // 清空由自身注入路由产生的 PF_ROUTE 回声事件，避免立即重复巡检。
+        while net_event_rx.try_recv().is_ok() {}
 
         {
             let mut inner = manager.lock().await;
             inner.fortinet_ip = Some(assigned_ip.clone());
             inner.fortinet_status = VpnStatus::Connected;
         }
+        emit_vpn_log(
+            &app_handle,
+            VpnType::Fortinet,
+            format!("北京服务器 VPN 隧道已就绪 ({interface_name}, {assigned_ip})"),
+        );
         let connected_message = if has_connected {
             "北京服务器 VPN 已自动重连，内网路由已恢复"
         } else {
@@ -948,7 +1157,11 @@ async fn maintain_split_network(
         );
         has_connected = true;
 
-        while interface_exists(&interface_name).await {
+        let mut safety_interval = tokio::time::interval(std::time::Duration::from_secs(15));
+        safety_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        safety_interval.tick().await;
+
+        let tunnel_down_reason: Option<String> = loop {
             let status = manager.lock().await.fortinet_status;
             if matches!(
                 status,
@@ -956,56 +1169,203 @@ async fn maintain_split_network(
             ) {
                 return;
             }
-            if let Ok(current_network) = get_primary_network_state().await {
-                if is_physical_interface(&current_network.interface)
-                    && current_network != primary_network
-                {
-                    emit_vpn_log(
-                        &app_handle,
-                        VpnType::Fortinet,
-                        format!(
-                            "检测到公网出口切换：{} ({}) -> {} ({})",
-                            primary_network.interface,
-                            primary_network.router,
-                            current_network.interface,
-                            current_network.router
-                        ),
-                    );
-                    primary_network = current_network;
-                    if let Err(error) = follow_mihomo_interface(&primary_network.interface).await {
-                        emit_vpn_log(&app_handle, VpnType::Fortinet, error);
+
+            tokio::select! {
+                maybe_event = event_rx.recv() => {
+                    match maybe_event {
+                        Some(FortinetTunnelEvent::Down { interface, reason }) => {
+                            if interface == interface_name || interface.is_empty() {
+                                break Some(reason);
+                            }
+                        }
+                        Some(FortinetTunnelEvent::FatalError(message)) => {
+                            cleanup_fortinet_error_resources(
+                                &sudo_password,
+                                &manager,
+                                &app_handle,
+                                message,
+                                false,
+                            )
+                            .await;
+                            return;
+                        }
+                        Some(FortinetTunnelEvent::Up { .. }) => {}
+                        None => return,
+                    }
+                }
+                maybe_net_event = net_event_rx.recv(), if net_events_open => {
+                    match maybe_net_event {
+                        Some(SystemNetworkEvent::SystemWokeFromSleep { sleep_secs }) => {
+                            emit_vpn_log(
+                                &app_handle,
+                                VpnType::Fortinet,
+                                format!("检测到 macOS 休眠唤醒（休眠约 {sleep_secs} 秒），立即刷新公网出口并触发隧道快速重连"),
+                            );
+                            if let Ok(current_network) = get_primary_network_state().await {
+                                if is_physical_interface(&current_network.interface)
+                                    && current_network != primary_network
+                                {
+                                    primary_network = current_network;
+                                    if let Err(error) = follow_mihomo_interface(&primary_network.interface).await {
+                                        emit_vpn_log(&app_handle, VpnType::Fortinet, error);
+                                    }
+                                }
+                            }
+                            match ensure_gateway_route(&sudo_password, &gateway_host, &primary_network).await {
+                                Ok(GatewayRouteOutcome::Added { target, .. }) => {
+                                    manager.lock().await.fortinet_gateway_host = Some(target);
+                                }
+                                Ok(GatewayRouteOutcome::Unchanged | GatewayRouteOutcome::ProxyManaged) => {}
+                                Err(error) => emit_vpn_log(&app_handle, VpnType::Fortinet, error),
+                            }
+                            let child_pid = manager
+                                .lock()
+                                .await
+                                .fortinet_child
+                                .as_ref()
+                                .and_then(|child| child.id());
+                            request_fast_reconnect(&sudo_password, child_pid).await;
+                            while net_event_rx.try_recv().is_ok() {}
+                        }
+                        Some(SystemNetworkEvent::RouteOrInterfaceChanged) => {
+                            // 合并 300ms 内的突发内核路由/接口事件，并保留期间到达的休眠唤醒信号。
+                            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                            let mut saw_wake = None;
+                            while let Ok(queued) = net_event_rx.try_recv() {
+                                if let SystemNetworkEvent::SystemWokeFromSleep { sleep_secs } = queued {
+                                    saw_wake = Some(sleep_secs);
+                                }
+                            }
+
+                            if !interface_exists(&interface_name).await {
+                                break Some("interface_removed".to_string());
+                            }
+
+                            let mut network_switched = false;
+                            if let Ok(current_network) = get_primary_network_state().await {
+                                if is_physical_interface(&current_network.interface)
+                                    && current_network != primary_network
+                                {
+                                    emit_vpn_log(
+                                        &app_handle,
+                                        VpnType::Fortinet,
+                                        format!(
+                                            "检测到公网出口切换：{} ({}) -> {} ({})",
+                                            primary_network.interface,
+                                            primary_network.router,
+                                            current_network.interface,
+                                            current_network.router
+                                        ),
+                                    );
+                                    primary_network = current_network;
+                                    network_switched = true;
+                                    if let Err(error) = follow_mihomo_interface(&primary_network.interface).await {
+                                        emit_vpn_log(&app_handle, VpnType::Fortinet, error);
+                                    }
+                                }
+                            }
+
+                            let mut mutated_routes = false;
+                            match ensure_gateway_route(&sudo_password, &gateway_host, &primary_network).await {
+                                Ok(GatewayRouteOutcome::Added { target, .. }) => {
+                                    mutated_routes = true;
+                                    manager.lock().await.fortinet_gateway_host = Some(target);
+                                }
+                                Ok(GatewayRouteOutcome::Unchanged | GatewayRouteOutcome::ProxyManaged) => {}
+                                Err(error) => emit_vpn_log(&app_handle, VpnType::Fortinet, error),
+                            }
+
+                            if is_legacy_ppp {
+                                if let Err(error) =
+                                    repair_primary_network(&sudo_password, &interface_name, &primary_network).await
+                                {
+                                    emit_vpn_log(&app_handle, VpnType::Fortinet, error);
+                                }
+                            }
+                            for route in &custom_routes {
+                                if !route_uses_interface(route, &interface_name).await {
+                                    mutated_routes = true;
+                                    if let Err(error) = install_split_routes(
+                                        &sudo_password,
+                                        std::slice::from_ref(route),
+                                        &interface_name,
+                                    )
+                                    .await
+                                    {
+                                        emit_vpn_log(&app_handle, VpnType::Fortinet, error);
+                                    }
+                                }
+                            }
+
+                            if network_switched || saw_wake.is_some() {
+                                let reason = if let Some(sleep_secs) = saw_wake {
+                                    format!("休眠唤醒 ({sleep_secs}s)")
+                                } else {
+                                    "公网出口切换".to_string()
+                                };
+                                emit_vpn_log(
+                                    &app_handle,
+                                    VpnType::Fortinet,
+                                    format!("因{reason}主动触发 Fortinet 毫秒级快速重连"),
+                                );
+                                let child_pid = manager
+                                    .lock()
+                                    .await
+                                    .fortinet_child
+                                    .as_ref()
+                                    .and_then(|child| child.id());
+                                request_fast_reconnect(&sudo_password, child_pid).await;
+                            }
+
+                            if mutated_routes {
+                                while net_event_rx.try_recv().is_ok() {}
+                            }
+                        }
+                        None => {
+                            net_events_open = false;
+                        }
+                    }
+                }
+                _ = safety_interval.tick() => {
+                    if !interface_exists(&interface_name).await {
+                        break Some("interface_missing".to_string());
+                    }
+                    let mut mutated_routes = false;
+                    match ensure_gateway_route(&sudo_password, &gateway_host, &primary_network).await {
+                        Ok(GatewayRouteOutcome::Added { target, .. }) => {
+                            mutated_routes = true;
+                            manager.lock().await.fortinet_gateway_host = Some(target);
+                        }
+                        Ok(GatewayRouteOutcome::Unchanged | GatewayRouteOutcome::ProxyManaged) => {}
+                        Err(error) => emit_vpn_log(&app_handle, VpnType::Fortinet, error),
+                    }
+                    if is_legacy_ppp {
+                        if let Err(error) =
+                            repair_primary_network(&sudo_password, &interface_name, &primary_network).await
+                        {
+                            emit_vpn_log(&app_handle, VpnType::Fortinet, error);
+                        }
+                    }
+                    for route in &custom_routes {
+                        if !route_uses_interface(route, &interface_name).await {
+                            mutated_routes = true;
+                            if let Err(error) = install_split_routes(
+                                &sudo_password,
+                                std::slice::from_ref(route),
+                                &interface_name,
+                            )
+                            .await
+                            {
+                                emit_vpn_log(&app_handle, VpnType::Fortinet, error);
+                            }
+                        }
+                    }
+                    if mutated_routes {
+                        while net_event_rx.try_recv().is_ok() {}
                     }
                 }
             }
-
-            match ensure_gateway_route(&sudo_password, &gateway_host, &primary_network).await {
-                Ok(GatewayRouteOutcome::Added(route_target)) => {
-                    manager.lock().await.fortinet_gateway_host = Some(route_target);
-                }
-                Ok(GatewayRouteOutcome::Unchanged | GatewayRouteOutcome::ProxyManaged) => {}
-                Err(error) => emit_vpn_log(&app_handle, VpnType::Fortinet, error),
-            }
-
-            if let Err(error) =
-                repair_primary_network(&sudo_password, &interface_name, &primary_network).await
-            {
-                emit_vpn_log(&app_handle, VpnType::Fortinet, error);
-            }
-            for route in &custom_routes {
-                if !route_uses_interface(route, &interface_name).await {
-                    if let Err(error) = install_split_routes(
-                        &sudo_password,
-                        std::slice::from_ref(route),
-                        &interface_name,
-                    )
-                    .await
-                    {
-                        emit_vpn_log(&app_handle, VpnType::Fortinet, error);
-                    }
-                }
-            }
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        }
+        };
 
         {
             let mut inner = manager.lock().await;
@@ -1015,10 +1375,14 @@ async fn maintain_split_network(
             inner.fortinet_status = VpnStatus::Connecting;
             inner.fortinet_ip = None;
         }
+        let down_hint = tunnel_down_reason
+            .as_deref()
+            .map(|reason| format!("（原因: {reason}）"))
+            .unwrap_or_default();
         emit_vpn_log(
             &app_handle,
             VpnType::Fortinet,
-            "检测到 PPP 隧道中断，正在自动重连并等待恢复分流路由",
+            format!("检测到隧道中断{down_hint}，正在自动重连并等待恢复分流路由"),
         );
         emit_status(
             &app_handle,
@@ -1115,18 +1479,33 @@ pub async fn connect_fortinet(
         };
         let existing_ppp_interfaces = list_ppp_interfaces().await;
 
-        let gateway_route_target =
+        let (gateway_route_target, bypassed_proxy_tun) =
             match ensure_gateway_route(&sudo_password, &host, &primary_network).await {
-                Ok(GatewayRouteOutcome::Added(route_target)) => Some(route_target),
+                Ok(GatewayRouteOutcome::Added {
+                    target,
+                    bypassed_tun,
+                }) => {
+                    if let Some(tun_iface) = bypassed_tun.as_deref() {
+                        emit_vpn_log(
+                            &app_handle,
+                            VpnType::Fortinet,
+                            format!(
+                                "检测到第三方 TUN 代理网卡 ({tun_iface}) 正在接管公网路由，已将北京 VPN 网关 {target} 固定直连物理出口 {}",
+                                primary_network.interface
+                            ),
+                        );
+                    }
+                    (Some(target), bypassed_tun)
+                }
                 Ok(GatewayRouteOutcome::ProxyManaged) => {
                     emit_vpn_log(
                         &app_handle,
                         VpnType::Fortinet,
                         "检测到 Mihomo Fake-IP，保留 TUN 接管 VPN 网关连接",
                     );
-                    None
+                    (None, None)
                 }
-                Ok(GatewayRouteOutcome::Unchanged) => None,
+                Ok(GatewayRouteOutcome::Unchanged) => (None, None),
                 Err(error) => {
                     mark_start_error(&state).await;
                     return Err(error);
@@ -1156,6 +1535,23 @@ pub async fn connect_fortinet(
                 return Err(format!("固定公网代理出口失败: {error}"));
             }
         };
+        if let Some(ref pinned) = mihomo_state {
+            emit_vpn_log(
+                &app_handle,
+                VpnType::Fortinet,
+                format!(
+                    "已固定 {} 公网出口至 {}，避免代理回环",
+                    pinned.label(),
+                    primary_network.interface
+                ),
+            );
+        } else if bypassed_proxy_tun.is_some() {
+            emit_vpn_log(
+                &app_handle,
+                VpnType::Fortinet,
+                "当前第三方代理未使用 Mihomo 控制端（如 OKZTWO/Sing-box/Surge 等），已启用原生 utun 隧道与网关直连共存模式",
+            );
+        }
         state.inner.lock().await.fortinet_mihomo_state = mihomo_state;
 
         if let Err(error) = state.inner().ensure_connections_allowed() {
@@ -1199,12 +1595,14 @@ pub async fn connect_fortinet(
         } = launch;
         state.inner.lock().await.fortinet_config_path = Some(temp_config_path.clone());
 
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
         let network_watcher = tokio::spawn(maintain_split_network(
             sudo_password.clone(),
             existing_ppp_interfaces,
             custom_routes,
             primary_network,
             host.clone(),
+            event_rx,
             state.inner.clone(),
             app_handle.clone(),
         ));
@@ -1227,8 +1625,18 @@ pub async fn connect_fortinet(
 
                 let signals = Arc::new(FortinetAttemptSignals::default());
                 tokio::join!(
-                    forward_logs(engine_stdout, watcher_app.clone(), signals.clone()),
-                    forward_logs(engine_stderr, watcher_app.clone(), signals.clone())
+                    forward_logs(
+                        engine_stdout,
+                        watcher_app.clone(),
+                        signals.clone(),
+                        event_tx.clone()
+                    ),
+                    forward_logs(
+                        engine_stderr,
+                        watcher_app.clone(),
+                        signals.clone(),
+                        event_tx.clone()
+                    )
                 );
 
                 // 引擎进程已退出；决定自动重试还是最终收尾。
@@ -1242,8 +1650,10 @@ pub async fn connect_fortinet(
                 failed_attempts += 1;
                 let authenticated =
                     tunnel_seen || signals.authenticated.load(Ordering::Relaxed);
+                let fatal_error = signals.fatal_error.load(Ordering::Relaxed);
 
-                if matches!(status, VpnStatus::Connecting | VpnStatus::Connected)
+                if !fatal_error
+                    && matches!(status, VpnStatus::Connecting | VpnStatus::Connected)
                     && authenticated
                     && failed_attempts <= FORTINET_MAX_AUTO_RETRIES
                 {
@@ -1323,9 +1733,11 @@ pub async fn connect_fortinet(
                     }
                 }
 
-                // 用户断开、重试预算耗尽或不可重试的失败：执行最终清理。
-                let (exit_status, gateway_host) = {
+                // 用户断开、致命错误、重试预算耗尽或不可重试的失败：执行最终清理。
+                let fatal_message = signals.take_fatal_message();
+                let (was_already_error, exit_status, gateway_host) = {
                     let mut inner = manager.lock().await;
+                    let was_already_error = inner.fortinet_status == VpnStatus::Error;
                     let exit_status = if matches!(
                         inner.fortinet_status,
                         VpnStatus::Disconnecting | VpnStatus::Disconnected
@@ -1341,7 +1753,7 @@ pub async fn connect_fortinet(
                     if let Some(network_watcher) = inner.fortinet_network_watcher.take() {
                         network_watcher.abort();
                     }
-                    (exit_status, inner.fortinet_gateway_host.take())
+                    (was_already_error, exit_status, inner.fortinet_gateway_host.take())
                 };
 
                 if let Some(gateway_host) = gateway_host {
@@ -1349,16 +1761,15 @@ pub async fn connect_fortinet(
                 }
                 let mihomo_state = manager.lock().await.fortinet_mihomo_state.take();
                 restore_mihomo_interface(mihomo_state).await;
-                emit_status(
-                    &watcher_app,
-                    exit_status,
-                    if exit_status == VpnStatus::Error {
-                        "北京服务器 VPN 进程意外退出，请检查日志"
+                if !(was_already_error && exit_status == VpnStatus::Error) {
+                    let exit_message = if exit_status == VpnStatus::Error {
+                        fatal_message
+                            .unwrap_or_else(|| "北京服务器 VPN 进程意外退出，请检查日志".to_string())
                     } else {
-                        "已断开"
-                    },
-                    None,
-                );
+                        "已断开".to_string()
+                    };
+                    emit_status(&watcher_app, exit_status, exit_message, None);
+                }
                 break;
             }
         });
@@ -1502,7 +1913,8 @@ pub async fn disconnect_fortinet(
 #[cfg(test)]
 mod tests {
     use super::{
-        is_host_route_for, is_mihomo_fake_ip, is_physical_interface, route_destination,
+        detect_fatal_engine_error, is_host_route_for, is_mihomo_fake_ip, is_physical_interface,
+        parse_utun_down_event, parse_utun_up_event, route_destination,
         route_matches_primary_network, routed_ipv4_destination, FortinetAttemptSignals, Ordering,
         PrimaryNetworkState,
     };
@@ -1513,7 +1925,7 @@ mod tests {
         assert_eq!(route_destination("192.168.100.0/24"), "192.168.100.0");
     }
 
-    /** 只有认证成功与隧道就绪的关键日志行才会触发自动重试信号。 */
+    /** 只有认证成功与隧道就绪的关键日志行才会触发自动重试信号，且识别致命错误阻止盲目重试。 */
     #[test]
     fn records_engine_progress_signals() {
         let signals = FortinetAttemptSignals::default();
@@ -1521,13 +1933,49 @@ mod tests {
         signals.record("ERROR:  SSL_connect: error:00000000:lib(0)::reason(0)");
         assert!(!signals.authenticated.load(Ordering::Relaxed));
         assert!(!signals.tunnel_up.load(Ordering::Relaxed));
+        assert!(!signals.fatal_error.load(Ordering::Relaxed));
 
         signals.record("INFO:   Authenticated.");
         assert!(signals.authenticated.load(Ordering::Relaxed));
         assert!(!signals.tunnel_up.load(Ordering::Relaxed));
 
-        signals.record("INFO:   Tunnel is up and running.");
+        signals.record("INFO:   YUYAN_UTUN_UP iface=utun7 ip=10.212.134.200 peer=169.254.2.1 mtu=1354");
         assert!(signals.tunnel_up.load(Ordering::Relaxed));
+
+        signals.record("ERROR:  Could not authenticate to gateway (Invalid credentials).");
+        assert!(signals.fatal_error.load(Ordering::Relaxed));
+        assert!(signals
+            .take_fatal_message()
+            .is_some_and(|message| message.contains("认证失败")));
+    }
+
+    /** 验证原生 utun 生命周期结构化事件和致命引擎错误解析准确。 */
+    #[test]
+    fn parses_utun_lifecycle_and_fatal_errors() {
+        assert_eq!(
+            parse_utun_up_event(
+                "INFO:   YUYAN_UTUN_UP iface=utun5 ip=10.212.134.88 peer=169.254.2.1 mtu=1354"
+            ),
+            Some(("utun5".to_string(), "10.212.134.88".to_string()))
+        );
+        assert_eq!(
+            parse_utun_up_event("INFO:   YUYAN_UTUN_UP iface=ppp0 ip=10.0.0.1"),
+            None
+        );
+        assert_eq!(
+            parse_utun_up_event("INFO:   YUYAN_UTUN_UP iface=utun5 ip=0.0.0.0"),
+            None
+        );
+        assert_eq!(
+            parse_utun_down_event("INFO:   YUYAN_UTUN_DOWN iface=utun5 reason=keepalive_timeout"),
+            Some(("utun5".to_string(), "keepalive_timeout".to_string()))
+        );
+        assert!(detect_fatal_engine_error(
+            "ERROR:  pppd: An error was detected in processing the options given"
+        )
+        .is_some());
+        assert!(detect_fatal_engine_error("ERROR:  Failed to create macOS utun interface").is_some());
+        assert!(detect_fatal_engine_error("INFO:   Tunnel is up and running.").is_none());
     }
 
     /** 验证只有真实物理接口可被选为动态公网出口。 */

@@ -1,188 +1,1700 @@
+diff --git a/Makefile.am b/Makefile.am
+index a2b0584..2796a47 100644
+--- a/Makefile.am
++++ b/Makefile.am
+@@ -3,6 +3,8 @@
+ bin_PROGRAMS = openfortivpn
+ openfortivpn_SOURCES = src/config.c src/config.h src/hdlc.c src/hdlc.h \
+ 		       src/http.c src/http.h src/io.c src/io.h \
++		       src/io_utun.c src/ppp.c src/ppp.h \
++		       src/utun_macos.c src/utun_macos.h \
+ 			   src/http_server.c src/ipv4.c \
+ 		       src/ipv4.h src/log.c src/log.h src/tunnel.c \
+ 		       src/tunnel.h src/main.c src/ssl.h src/xml.c \
 diff --git a/src/io.c b/src/io.c
-index ac16212..2443207 100644
+index ac16212..c19c162 100644
 --- a/src/io.c
 +++ b/src/io.c
-@@ -178,6 +178,41 @@ static os_semaphore_t sem_pppd_ready;
- static os_semaphore_t sem_if_config;
- static os_semaphore_t sem_stop_io;
+@@ -26,6 +26,8 @@
+  *  all source files in the program, then also delete it here.
+  */
  
-+#define packet_is_lcp_echo_request(packet) \
-+	((packet)->len >= 3 \
-+	 && pkt_data(packet)[0] == 0xc0 \
-+	 && pkt_data(packet)[1] == 0x21 \
-+	 && pkt_data(packet)[2] == 0x09)
++#ifndef __APPLE__
 +
-+#define packet_is_lcp_echo_reply(packet) \
-+	((packet)->len >= 3 \
-+	 && pkt_data(packet)[0] == 0xc0 \
-+	 && pkt_data(packet)[1] == 0x21 \
-+	 && pkt_data(packet)[2] == 0x0a)
+ #include "io.h"
+ #include "hdlc.h"
+ #include "ssl.h"
+@@ -789,3 +791,7 @@ err_signal:
+ err_sockopt:
+ 	return 1;
+ }
 +
-+/** 记录 TLS 传输结束原因，并保留 OpenSSL 错误队列用于定位服务端主动断开。 */
++#else
++typedef int openfortivpn_io_legacy_placeholder_t;
++#endif /* !__APPLE__ */
+diff --git a/src/io.h b/src/io.h
+index f99be27..f67b1f9 100644
+--- a/src/io.h
++++ b/src/io.h
+@@ -60,4 +60,9 @@ int io_loop(struct tunnel *tunnel);
+ 
+ int get_sig_received(void);
+ 
++#ifdef __APPLE__
++int peek_reconnect_requested(void);
++int consume_reconnect_requested(void);
++#endif
++
+ #endif
+diff --git a/src/io_utun.c b/src/io_utun.c
+new file mode 100644
+index 0000000..82ebe4c
+--- /dev/null
++++ b/src/io_utun.c
+@@ -0,0 +1,862 @@
++/*
++ *  Single-threaded non-blocking poll() reactor for macOS native utun + OpenSSL.
++ *
++ *  Design goals:
++ *  - Eliminate /usr/sbin/pppd, PTY, and HDLC byte-stuffing/CRC16 overhead.
++ *  - Keep all OpenSSL SSL_read/SSL_write calls strictly on one thread (100% OpenSSL 3.x safe).
++ *  - Zero per-packet malloc/free on the IPv4 hot path; batch TLS writes up to 16 KiB.
++ *  - Active 10s LCP Echo-Request with 3-miss / 25s idle-RX dead-peer detection.
++ *  - Support SIGUSR1 instant fast-reconnect on physical network switch or macOS sleep wake.
++ */
++
++#ifdef __APPLE__
++
++#include "io.h"
++#include "log.h"
++#include "ppp.h"
++#include "ssl.h"
++#include "tunnel.h"
++#include "utun_macos.h"
++
++#include <arpa/inet.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <netinet/tcp.h>
++#include <poll.h>
++#include <signal.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <sys/uio.h>
++#include <time.h>
++#include <unistd.h>
++
++#define UTUN_MAX_IP_PKT             2048
++#define UTUN_MAX_PPP_PKT            (UTUN_MAX_IP_PKT + 2)
++#define TLS_RX_BUF_CAP              (32 * 1024)
++#define TLS_TX_BUF_CAP              (64 * 1024)
++#define TLS_TX_DATA_WATERMARK       (48 * 1024)
++#define TLS_TX_MAX_RECORD           (16 * 1024)
++#define UTUN_RX_DRAIN_BURST         32
++#define UTUN_TX_RING_CAP            128
++
++#define LCP_ECHO_INTERVAL_MS        10000
++#define LCP_DPD_MAX_MISSED_ECHOES   3
++#define LCP_DPD_IDLE_RX_MS          25000
++#define PPP_HANDSHAKE_TIMEOUT_MS    25000
++#define PPP_HANDSHAKE_RETRY_MS      3000
++
++volatile sig_atomic_t sig_received = 0;
++static volatile sig_atomic_t sig_reconnect_requested = 0;
++static int g_wake_pipe_write_fd = -1;
++
++int get_sig_received(void)
++{
++	return (int)sig_received;
++}
++
++int peek_reconnect_requested(void)
++{
++	return (int)sig_reconnect_requested;
++}
++
++int consume_reconnect_requested(void)
++{
++	int requested = (int)sig_reconnect_requested;
++
++	sig_reconnect_requested = 0;
++	return requested;
++}
++
++static void notify_wake_pipe(void)
++{
++	int fd = g_wake_pipe_write_fd;
++
++	if (fd >= 0) {
++		uint8_t byte = 1;
++		ssize_t ignored = write(fd, &byte, 1);
++		(void)ignored;
++	}
++}
++
++static void utun_sig_handler(int signo)
++{
++	if (signo == SIGUSR1) {
++		sig_reconnect_requested = 1;
++		notify_wake_pipe();
++		return;
++	}
++	sig_received = signo;
++	if (signo == SIGINT || signo == SIGTERM)
++		notify_wake_pipe();
++}
++
++static uint64_t monotonic_now_ms(void)
++{
++	struct timespec ts;
++
++	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
++		return 0;
++	return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
++}
++
++struct utun_tx_slot {
++	size_t len;
++	uint8_t buf[4 + UTUN_MAX_IP_PKT];
++};
++
++struct utun_reactor {
++	struct tunnel *tunnel;
++	struct ppp_context *ppp_ctx;
++	int wake_pipe[2];
++
++	/* Contiguous TLS RX stream buffer */
++	uint8_t rx_buf[TLS_RX_BUF_CAP];
++	size_t rx_off;
++	size_t rx_len;
++
++	/* Contiguous TLS TX stream buffer */
++	uint8_t tx_buf[TLS_TX_BUF_CAP];
++	size_t tx_off;
++	size_t tx_len;
++	int pending_ssl_write_len;
++	int ssl_read_wants_write;
++	int ssl_write_wants_read;
++
++	/* Bounded ring for deferred utun writes when utun returns EAGAIN/ENOBUFS */
++	struct utun_tx_slot utun_ring[UTUN_TX_RING_CAP];
++	size_t utun_ring_head;
++	size_t utun_ring_count;
++
++	/* Timers & keepalive DPD state */
++	uint64_t started_ms;
++	uint64_t last_handshake_retry_ms;
++	uint64_t last_rx_ms;
++	uint64_t last_echo_sent_ms;
++	uint8_t echo_id;
++	unsigned int unanswered_echoes;
++	unsigned int echo_requests_sent;
++	unsigned int echo_replies_seen;
++	int handshake_retries;
++
++	const char *stop_reason;
++	int stop_fatal;
++};
++
++static size_t tx_buffered(const struct utun_reactor *r)
++{
++	return r->tx_len - r->tx_off;
++}
++
++static void tx_compact_if_needed(struct utun_reactor *r, size_t needed)
++{
++	size_t used = tx_buffered(r);
++
++	if (used == 0) {
++		r->tx_off = 0;
++		r->tx_len = 0;
++		return;
++	}
++	if (TLS_TX_BUF_CAP - r->tx_len < needed && r->tx_off > 0) {
++		memmove(r->tx_buf, &r->tx_buf[r->tx_off], used);
++		r->tx_off = 0;
++		r->tx_len = used;
++	}
++}
++
++static int tx_enqueue_ppp_frame(struct utun_reactor *r,
++                                const uint8_t *ppp_data, size_t ppp_len)
++{
++	size_t total = 6 + ppp_len;
++	uint8_t *dst;
++
++	if (ppp_len == 0 || ppp_len > UTUN_MAX_PPP_PKT)
++		return -1;
++	tx_compact_if_needed(r, total);
++	if (TLS_TX_BUF_CAP - r->tx_len < total)
++		return -1;
++
++	dst = &r->tx_buf[r->tx_len];
++	dst[0] = (uint8_t)(total >> 8);
++	dst[1] = (uint8_t)(total & 0xff);
++	dst[2] = 0x50;
++	dst[3] = 0x50;
++	dst[4] = (uint8_t)(ppp_len >> 8);
++	dst[5] = (uint8_t)(ppp_len & 0xff);
++	memcpy(&dst[6], ppp_data, ppp_len);
++	r->tx_len += total;
++	return 0;
++}
++
++static void utun_enqueue_deferred(struct utun_reactor *r,
++                                  const uint8_t *ip_data, size_t ip_len)
++{
++	uint32_t af = htonl(AF_INET);
++	size_t idx;
++	struct utun_tx_slot *slot;
++
++	if (ip_len == 0 || ip_len > UTUN_MAX_IP_PKT)
++		return;
++	if (r->utun_ring_count >= UTUN_TX_RING_CAP) {
++		/* Tail drop on extreme burst so inner TCP backs off cleanly */
++		return;
++	}
++	idx = (r->utun_ring_head + r->utun_ring_count) % UTUN_TX_RING_CAP;
++	slot = &r->utun_ring[idx];
++	memcpy(slot->buf, &af, 4);
++	memcpy(&slot->buf[4], ip_data, ip_len);
++	slot->len = 4 + ip_len;
++	r->utun_ring_count++;
++}
++
++static void utun_flush_deferred(struct utun_reactor *r)
++{
++	while (r->utun_ring_count > 0) {
++		struct utun_tx_slot *slot = &r->utun_ring[r->utun_ring_head];
++		ssize_t n = write(r->tunnel->utun_fd, slot->buf, slot->len);
++
++		if (n < 0) {
++			if (errno == EINTR)
++				continue;
++			if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS)
++				break;
++			log_warn("utun write failed: %s\n", strerror(errno));
++			r->stop_reason = "utun_write_failed";
++			r->stop_fatal = 1;
++			break;
++		}
++		r->utun_ring_head = (r->utun_ring_head + 1) % UTUN_TX_RING_CAP;
++		r->utun_ring_count--;
++	}
++}
++
++static void utun_write_ip_packet(struct utun_reactor *r,
++                                 const uint8_t *ip_data, size_t ip_len)
++{
++	if (r->utun_ring_count > 0) {
++		utun_enqueue_deferred(r, ip_data, ip_len);
++		return;
++	}
++
++	for (;;) {
++		uint32_t af = htonl(AF_INET);
++		struct iovec iov[2];
++		ssize_t n;
++
++		iov[0].iov_base = &af;
++		iov[0].iov_len = sizeof(af);
++		/* writev takes non-const iov_base in POSIX; kernel only reads it */
++		iov[1].iov_base = (void *)ip_data;
++		iov[1].iov_len = ip_len;
++
++		n = writev(r->tunnel->utun_fd, iov, 2);
++		if (n >= 0)
++			return;
++		if (errno == EINTR)
++			continue;
++		if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS) {
++			utun_enqueue_deferred(r, ip_data, ip_len);
++			return;
++		}
++		log_warn("utun writev failed: %s\n", strerror(errno));
++		r->stop_reason = "utun_write_failed";
++		r->stop_fatal = 1;
++		return;
++	}
++}
++
++static int activate_utun_interface(struct utun_reactor *r)
++{
++	struct tunnel *tunnel = r->tunnel;
++	struct ppp_context *ctx = r->ppp_ctx;
++	uint32_t effective_peer = 0;
++	uint16_t effective_mtu = 0;
++	char local_str[INET_ADDRSTRLEN];
++	char peer_str[INET_ADDRSTRLEN];
++	char ns1_str[INET_ADDRSTRLEN];
++	char ns2_str[INET_ADDRSTRLEN];
++	struct in_addr peer_in;
++
++	memcpy(&tunnel->ipv4.ip_addr.s_addr, &ctx->local_ip, 4);
++	memcpy(&tunnel->ipv4.ns1_addr.s_addr, &ctx->dns_primary, 4);
++	memcpy(&tunnel->ipv4.ns2_addr.s_addr, &ctx->dns_secondary, 4);
++
++	if (utun_macos_configure(tunnel->ppp_iface, ctx->local_ip, ctx->peer_ip,
++	                         ctx->mru, &effective_peer, &effective_mtu) != 0) {
++		r->stop_reason = "utun_config_failed";
++		r->stop_fatal = 1;
++		return -1;
++	}
++
++	inet_ntop(AF_INET, &tunnel->ipv4.ip_addr, local_str, sizeof(local_str));
++	peer_in.s_addr = effective_peer;
++	inet_ntop(AF_INET, &peer_in, peer_str, sizeof(peer_str));
++	inet_ntop(AF_INET, &tunnel->ipv4.ns1_addr, ns1_str, sizeof(ns1_str));
++	inet_ntop(AF_INET, &tunnel->ipv4.ns2_addr, ns2_str, sizeof(ns2_str));
++
++	log_info("Got addresses: [%s], ns [%s, %s]\n", local_str, ns1_str, ns2_str);
++	log_info("Negotiation complete.\n");
++
++	tunnel->state = STATE_UP;
++	tunnel->ever_up = 1;
++	r->last_rx_ms = monotonic_now_ms();
++	r->last_echo_sent_ms = r->last_rx_ms;
++	r->unanswered_echoes = 0;
++
++	if (tunnel->on_ppp_if_up != NULL) {
++		if (tunnel->on_ppp_if_up(tunnel) != 0) {
++			r->stop_reason = "if_up_callback_failed";
++			r->stop_fatal = 1;
++			return -1;
++		}
++	}
++
++	log_info("YUYAN_UTUN_UP iface=%s ip=%s peer=%s mtu=%u\n",
++	         tunnel->ppp_iface, local_str, peer_str, (unsigned int)effective_mtu);
++	return 0;
++}
++
++static void process_gateway_frame(struct utun_reactor *r,
++                                  const uint8_t *ppp_data, size_t ppp_len)
++{
++	uint8_t *response = NULL;
++	uint8_t *ip_payload = NULL;
++	size_t resp_len = 0;
++	size_t ip_len = 0;
++	int ppp_ret;
++
++	r->last_rx_ms = monotonic_now_ms();
++
++	/* Zero-copy IPv4 fast path */
++	if (r->tunnel->state == STATE_UP &&
++	    ppp_len > 2 &&
++	    ppp_data[0] == 0x00 && ppp_data[1] == 0x21) {
++		utun_write_ip_packet(r, &ppp_data[2], ppp_len - 2);
++		return;
++	}
++
++	ppp_ret = ppp_process_incoming(r->ppp_ctx, ppp_data, ppp_len,
++	                               &response, &resp_len,
++	                               &ip_payload, &ip_len);
++
++	if (ppp_ret == PPP_RET_IP_PACKET) {
++		if (r->tunnel->state == STATE_UP && ip_payload && ip_len > 0)
++			utun_write_ip_packet(r, ip_payload, ip_len);
++		free(ip_payload);
++	} else if (ppp_ret == PPP_RET_NEGOTIATE) {
++		if (r->tunnel->state != STATE_UP)
++			(void)activate_utun_interface(r);
++	} else if (ppp_ret == PPP_RET_ECHO_REPLY) {
++		r->unanswered_echoes = 0;
++		r->echo_replies_seen++;
++		if (r->echo_replies_seen == 1 || r->echo_replies_seen % 12 == 0)
++			log_debug("PPP keepalive confirmed: received %u LCP echo replies.\n",
++			          r->echo_replies_seen);
++	} else if (ppp_ret == PPP_RET_TERMINATED) {
++		log_warn("FortiGate requested PPP tunnel termination.\n");
++		if (response && resp_len > 0)
++			(void)tx_enqueue_ppp_frame(r, response, resp_len);
++		free(response);
++		r->stop_reason = "peer_ppp_terminated";
++		r->stop_fatal = 1;
++		return;
++	} else if (ppp_ret == PPP_RET_ERROR) {
++		log_warn("Ignored malformed PPP control frame (%lu bytes).\n",
++		         (unsigned long)ppp_len);
++	}
++
++	if (response) {
++		if (resp_len > 0)
++			(void)tx_enqueue_ppp_frame(r, response, resp_len);
++		free(response);
++	}
++}
++
++static void drain_rx_frames(struct utun_reactor *r)
++{
++	static const char http_header[6] = "HTTP/1";
++
++	while (!r->stop_fatal) {
++		size_t avail = r->rx_len - r->rx_off;
++		const uint8_t *hdr;
++		uint16_t total, magic, size;
++
++		if (avail < 6)
++			break;
++
++		hdr = &r->rx_buf[r->rx_off];
++		if (memcmp(hdr, http_header, 6) == 0) {
++			log_error("Could not authenticate to the gateway. Please make sure tunnel mode is allowed by the gateway, check the realm, etc.\n");
++			r->stop_reason = "gateway_http_rejected";
++			r->stop_fatal = 1;
++			return;
++		}
++
++		total = (uint16_t)(((uint16_t)hdr[0] << 8) | hdr[1]);
++		magic = (uint16_t)(((uint16_t)hdr[2] << 8) | hdr[3]);
++		size  = (uint16_t)(((uint16_t)hdr[4] << 8) | hdr[5]);
++
++		if (magic != 0x5050 || total < 6 || total - 6 != size ||
++		    size > UTUN_MAX_PPP_PKT) {
++			log_error("Received bad gateway frame header (total=%u magic=0x%04x size=%u).\n",
++			          total, magic, size);
++			r->stop_reason = "invalid_gateway_frame";
++			r->stop_fatal = 1;
++			return;
++		}
++
++		if (avail < total)
++			break;
++
++		r->rx_off += total;
++		if (size > 0)
++			process_gateway_frame(r, hdr + 6, size);
++	}
++
++	if (r->rx_off == r->rx_len) {
++		r->rx_off = 0;
++		r->rx_len = 0;
++	} else if (r->rx_off > 0 && TLS_RX_BUF_CAP - r->rx_len < UTUN_MAX_PPP_PKT + 6) {
++		size_t rem = r->rx_len - r->rx_off;
++
++		memmove(r->rx_buf, &r->rx_buf[r->rx_off], rem);
++		r->rx_off = 0;
++		r->rx_len = rem;
++	}
++}
++
 +static void log_tls_transport_end(const char *operation, int error,
-+                                  unsigned int lcp_echo_replies)
++                                  unsigned int echo_replies)
 +{
 +	unsigned long tls_error = ERR_peek_last_error();
 +
 +	if (error == ERR_TLS_SEE_ERRNO) {
 +		log_warn("TLS transport ended while %s: %s (errno=%d); LCP echo replies=%u.\n",
-+		         operation, err_ssl_str(error), errno, lcp_echo_replies);
-+	} else if ((error == ERR_TLS_PROTOCOL || error == ERR_TLS_SEE_TLSERR)
-+	           && tls_error != 0) {
-+		char error_buffer[256];
++		         operation, err_ssl_str(error), errno, echo_replies);
++	} else if ((error == ERR_TLS_PROTOCOL || error == ERR_TLS_SEE_TLSERR) &&
++	           tls_error != 0) {
++		char err_buf[256];
 +
-+		ERR_error_string_n(tls_error, error_buffer, sizeof(error_buffer));
++		ERR_error_string_n(tls_error, err_buf, sizeof(err_buf));
 +		log_warn("TLS transport ended while %s: %s; OpenSSL=%s; LCP echo replies=%u.\n",
-+		         operation, err_ssl_str(error), error_buffer,
-+		         lcp_echo_replies);
++		         operation, err_ssl_str(error), err_buf, echo_replies);
 +	} else {
 +		log_warn("TLS transport ended while %s: %s; LCP echo replies=%u.\n",
-+		         operation, err_ssl_str(error), lcp_echo_replies);
++		         operation, err_ssl_str(error), echo_replies);
 +	}
 +}
 +
- /*
-  * Thread to read bytes from the pppd pty, convert them to ppp packets and add
-  * them to the 'pty_to_ssl' pool.
-@@ -187,6 +222,7 @@ static void *pppd_read(void *arg)
- 	struct tunnel *tunnel = (struct tunnel *) arg;
- 	uint8_t buf[PKT_BUF_SZ];
- 	int first_time = 1;
-+	unsigned int lcp_echo_requests = 0;
- 	off_t off_r, off_w;
- 	fd_set read_fd;
- 
-@@ -262,8 +298,14 @@ static void *pppd_read(void *arg)
- 			packet = repacket;
- 			packet->len = pktsize;
- 
--			log_debug("%s ---> gateway (%lu bytes)\n", PPP_DAEMON,
--			          packet->len);
-+			log_debug_all("%s ---> gateway (%lu bytes)\n", PPP_DAEMON,
-+			              packet->len);
-+			if (packet_is_lcp_echo_request(packet)) {
-+				lcp_echo_requests++;
-+				if (lcp_echo_requests == 1 || lcp_echo_requests % 12 == 0)
-+					log_debug("PPP keepalive active: forwarded %u LCP echo requests.\n",
-+					          lcp_echo_requests);
-+			}
- #if HAVE_USR_SBIN_PPPD
- 			log_packet("pppd:   ", packet->len, pkt_data(packet));
- #else
-@@ -436,6 +478,7 @@ static void debug_bad_packet(struct tunnel *tunnel, uint8_t *header)
- static void *ssl_read(void *arg)
- {
- 	struct tunnel *tunnel = (struct tunnel *) arg;
-+	unsigned int lcp_echo_replies = 0;
- 	//uint8_t buf[PKT_BUF_SZ];
- 
- 	log_debug("%s thread\n", __func__);
-@@ -449,8 +492,8 @@ static void *ssl_read(void *arg)
- 
- 		ret = safe_ssl_read_all(tunnel->ssl_handle, header, 6);
- 		if (ret < 0) {
--			log_debug("Error reading from TLS connection (%s).\n",
--			          err_ssl_str(ret));
-+			log_tls_transport_end("reading packet header", ret,
-+			                      lcp_echo_replies);
- 			break;
- 		}
- 
-@@ -486,14 +529,20 @@ static void *ssl_read(void *arg)
- 		ret = safe_ssl_read_all(tunnel->ssl_handle, pkt_data(packet),
- 		                        size);
- 		if (ret < 0) {
--			log_debug("Error reading from TLS connection (%s).\n",
--			          err_ssl_str(ret));
-+			log_tls_transport_end("reading packet payload", ret,
-+			                      lcp_echo_replies);
- 			free(packet);
- 			break;
- 		}
- 
--		log_debug("gateway ---> %s (%lu bytes)\n", PPP_DAEMON, packet->len);
-+		log_debug_all("gateway ---> %s (%lu bytes)\n", PPP_DAEMON, packet->len);
- 		log_packet("gtw:    ", packet->len, pkt_data(packet));
-+		if (packet_is_lcp_echo_reply(packet)) {
-+			lcp_echo_replies++;
-+			if (lcp_echo_replies == 1 || lcp_echo_replies % 12 == 0)
-+				log_debug("PPP keepalive confirmed: received %u LCP echo replies.\n",
-+				          lcp_echo_replies);
++static void pump_ssl_read(struct utun_reactor *r)
++{
++	SSL *ssl = r->tunnel->ssl_handle;
++
++	r->ssl_read_wants_write = 0;
++	while (!r->stop_fatal) {
++		size_t space = TLS_RX_BUF_CAP - r->rx_len;
++		int n;
++
++		if (space == 0)
++			break;
++		ERR_clear_error();
++		n = SSL_read(ssl, &r->rx_buf[r->rx_len], (int)space);
++		if (n > 0) {
++			r->rx_len += (size_t)n;
++			drain_rx_frames(r);
++			if (SSL_pending(ssl) == 0)
++				break;
++			continue;
 +		}
- 
- 		if (tunnel->state == STATE_CONNECTING) {
- 			if (packet_is_ip_plus_dns(packet)) {
++		{
++			int ssl_err = SSL_get_error(ssl, n);
++
++			if (ssl_err == SSL_ERROR_WANT_READ) {
++				break;
++			} else if (ssl_err == SSL_ERROR_WANT_WRITE) {
++				r->ssl_read_wants_write = 1;
++				break;
++			} else {
++				int code = handle_ssl_error(ssl, n);
++
++				if (code == ERR_TLS_AGAIN)
++					break;
++				log_tls_transport_end("reading tunnel stream", code,
++				                      r->echo_replies_seen);
++				r->stop_reason = "tls_read_failed";
++				r->stop_fatal = 1;
++				break;
++			}
++		}
++	}
++}
++
++static void pump_ssl_write(struct utun_reactor *r)
++{
++	SSL *ssl = r->tunnel->ssl_handle;
++
++	r->ssl_write_wants_read = 0;
++	while (!r->stop_fatal && tx_buffered(r) > 0) {
++		size_t avail = tx_buffered(r);
++		int to_write = r->pending_ssl_write_len;
++		int n;
++
++		if (to_write <= 0) {
++			to_write = (int)(avail > TLS_TX_MAX_RECORD ?
++			                 TLS_TX_MAX_RECORD : avail);
++		}
++		ERR_clear_error();
++		n = SSL_write(ssl, &r->tx_buf[r->tx_off], to_write);
++		if (n > 0) {
++			r->pending_ssl_write_len = 0;
++			r->tx_off += (size_t)n;
++			if (r->tx_off == r->tx_len) {
++				r->tx_off = 0;
++				r->tx_len = 0;
++			}
++			continue;
++		}
++		{
++			int ssl_err = SSL_get_error(ssl, n);
++
++			if (ssl_err == SSL_ERROR_WANT_WRITE) {
++				r->pending_ssl_write_len = to_write;
++				break;
++			} else if (ssl_err == SSL_ERROR_WANT_READ) {
++				r->pending_ssl_write_len = to_write;
++				r->ssl_write_wants_read = 1;
++				break;
++			} else {
++				int code = handle_ssl_error(ssl, n);
++
++				if (code == ERR_TLS_AGAIN) {
++					r->pending_ssl_write_len = to_write;
++					break;
++				}
++				log_tls_transport_end("writing tunnel stream", code,
++				                      r->echo_replies_seen);
++				r->stop_reason = "tls_write_failed";
++				r->stop_fatal = 1;
++				break;
++			}
++		}
++	}
++}
++
++static void pump_utun_read(struct utun_reactor *r)
++{
++	const uint32_t expected_af = htonl(AF_INET);
++	int count;
++
++	if (r->tunnel->state != STATE_UP)
++		return;
++
++	for (count = 0; count < UTUN_RX_DRAIN_BURST && !r->stop_fatal; count++) {
++		size_t max_frame = 6 + 2 + UTUN_MAX_IP_PKT;
++		uint8_t *slot;
++		ssize_t n;
++		size_t ip_len, ppp_len, total;
++
++		if (tx_buffered(r) >= TLS_TX_DATA_WATERMARK)
++			break;
++		tx_compact_if_needed(r, max_frame);
++		if (TLS_TX_BUF_CAP - r->tx_len < max_frame)
++			break;
++
++		/*
++		 * Zero-copy in-place framing:
++		 * - read() writes [4B AF_INET][IP payload] into slot + 4
++		 * - overwrite slot[6..7] with PPP IPv4 protocol 0x0021
++		 * - overwrite slot[0..5] with Fortinet 6B header
++		 */
++		slot = &r->tx_buf[r->tx_len];
++		n = read(r->tunnel->utun_fd, slot + 4, 4 + UTUN_MAX_IP_PKT);
++		if (n < 0) {
++			if (errno == EINTR)
++				continue;
++			if (errno == EAGAIN || errno == EWOULDBLOCK)
++				break;
++			log_warn("utun read failed: %s\n", strerror(errno));
++			r->stop_reason = "utun_read_failed";
++			r->stop_fatal = 1;
++			break;
++		}
++		if (n <= 4)
++			continue;
++		if (memcmp(slot + 4, &expected_af, 4) != 0)
++			continue; /* Drop IPv6/non-IPv4 silently */
++
++		ip_len = (size_t)n - 4;
++		ppp_len = ip_len + 2;
++		total = ppp_len + 6;
++
++		slot[0] = (uint8_t)(total >> 8);
++		slot[1] = (uint8_t)(total & 0xff);
++		slot[2] = 0x50;
++		slot[3] = 0x50;
++		slot[4] = (uint8_t)(ppp_len >> 8);
++		slot[5] = (uint8_t)(ppp_len & 0xff);
++		slot[6] = 0x00;
++		slot[7] = 0x21;
++
++		r->tx_len += total;
++	}
++}
++
++static void handle_periodic_timers(struct utun_reactor *r)
++{
++	uint64_t now = monotonic_now_ms();
++
++	if (r->tunnel->state == STATE_CONNECTING) {
++		if (now - r->started_ms >= PPP_HANDSHAKE_TIMEOUT_MS) {
++			log_error("PPP negotiation timed out after %u ms.\n",
++			          (unsigned int)(now - r->started_ms));
++			r->stop_reason = "ppp_handshake_timeout";
++			r->stop_fatal = 1;
++			return;
++		}
++		if (r->ppp_ctx->state == PPP_STATE_LCP_SENT &&
++		    r->handshake_retries < 4 &&
++		    now - r->last_handshake_retry_ms >= PPP_HANDSHAKE_RETRY_MS) {
++			uint8_t *pkt = NULL;
++			size_t len = 0;
++
++			if (ppp_start_negotiation(r->ppp_ctx, &pkt, &len) == 0) {
++				(void)tx_enqueue_ppp_frame(r, pkt, len);
++				free(pkt);
++				r->handshake_retries++;
++				r->last_handshake_retry_ms = now;
++				log_debug("Retransmitted LCP Config-Request (#%d).\n",
++				          r->handshake_retries);
++			}
++		}
++		return;
++	}
++
++	if (r->tunnel->state != STATE_UP)
++		return;
++
++	if (r->unanswered_echoes >= LCP_DPD_MAX_MISSED_ECHOES &&
++	    now - r->last_rx_ms >= LCP_DPD_IDLE_RX_MS) {
++		log_warn("PPP keepalive timeout: %u unanswered LCP echoes and %lu ms without gateway RX.\n",
++		         r->unanswered_echoes,
++		         (unsigned long)(now - r->last_rx_ms));
++		r->stop_reason = "keepalive_timeout";
++		r->stop_fatal = 1;
++		return;
++	}
++
++	if (now - r->last_echo_sent_ms >= LCP_ECHO_INTERVAL_MS) {
++		uint8_t *echo_data = NULL;
++		size_t echo_len = 0;
++
++		r->echo_id++;
++		if (ppp_build_echo_request(r->echo_id, r->ppp_ctx->magic_number,
++		                           &echo_data, &echo_len) == 0) {
++			if (tx_enqueue_ppp_frame(r, echo_data, echo_len) == 0) {
++				r->last_echo_sent_ms = now;
++				r->unanswered_echoes++;
++				r->echo_requests_sent++;
++				if (r->echo_requests_sent == 1 ||
++				    r->echo_requests_sent % 12 == 0)
++					log_debug("PPP keepalive active: sent %u LCP echo requests.\n",
++					          r->echo_requests_sent);
++			}
++			free(echo_data);
++		}
++	}
++}
++
++int io_loop(struct tunnel *tunnel)
++{
++	struct utun_reactor *r;
++	int tcp_nodelay_flag = 1;
++	int orig_ssl_flags = -1;
++	int ret = 0;
++
++	r = calloc(1, sizeof(*r));
++	if (!r) {
++		log_error("calloc(utun_reactor) failed.\n");
++		return 1;
++	}
++	r->tunnel = tunnel;
++	r->ppp_ctx = (struct ppp_context *)tunnel->ppp_ctx;
++	r->wake_pipe[0] = -1;
++	r->wake_pipe[1] = -1;
++	r->stop_reason = "normal";
++
++	if (pipe(r->wake_pipe) != 0) {
++		log_error("pipe() failed: %s\n", strerror(errno));
++		free(r);
++		return 1;
++	}
++	(void)fcntl(r->wake_pipe[0], F_SETFL, O_NONBLOCK);
++	(void)fcntl(r->wake_pipe[1], F_SETFL, O_NONBLOCK);
++	(void)fcntl(r->wake_pipe[0], F_SETFD, FD_CLOEXEC);
++	(void)fcntl(r->wake_pipe[1], F_SETFD, FD_CLOEXEC);
++	g_wake_pipe_write_fd = r->wake_pipe[1];
++
++	if (setsockopt(tunnel->ssl_socket, IPPROTO_TCP, TCP_NODELAY,
++	               (const char *)&tcp_nodelay_flag, sizeof(int)) != 0) {
++		log_warn("setsockopt TCP_NODELAY: %s\n", strerror(errno));
++	}
++
++	/* Switch TLS socket to non-blocking mode for the single-threaded reactor */
++	orig_ssl_flags = fcntl(tunnel->ssl_socket, F_GETFL, 0);
++	if (orig_ssl_flags < 0 ||
++	    fcntl(tunnel->ssl_socket, F_SETFL, orig_ssl_flags | O_NONBLOCK) < 0) {
++		log_error("fcntl(ssl_socket, O_NONBLOCK) failed: %s\n", strerror(errno));
++		ret = 1;
++		goto cleanup;
++	}
++	SSL_set_mode(tunnel->ssl_handle,
++	             SSL_MODE_ENABLE_PARTIAL_WRITE |
++	             SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
++
++	if (signal(SIGINT, utun_sig_handler) == SIG_ERR ||
++	    signal(SIGTERM, utun_sig_handler) == SIG_ERR ||
++	    signal(SIGUSR1, utun_sig_handler) == SIG_ERR ||
++	    signal(SIGHUP, SIG_IGN) == SIG_ERR) {
++		log_error("signal() setup failed.\n");
++		ret = 1;
++		goto cleanup;
++	}
++
++	r->started_ms = monotonic_now_ms();
++	r->last_handshake_retry_ms = r->started_ms;
++	r->last_rx_ms = r->started_ms;
++	r->last_echo_sent_ms = r->started_ms;
++
++	/* Seed initial LCP negotiation packet */
++	{
++		uint8_t *start_pkt = NULL;
++		size_t start_len = 0;
++
++		if (ppp_start_negotiation(r->ppp_ctx, &start_pkt, &start_len) != 0 ||
++		    tx_enqueue_ppp_frame(r, start_pkt, start_len) != 0) {
++			free(start_pkt);
++			log_error("Failed to seed initial PPP LCP packet.\n");
++			ret = 1;
++			goto cleanup;
++		}
++		free(start_pkt);
++	}
++
++	log_info("macOS native utun reactor started on %s (zero-pppd, batched TLS).\n",
++	         tunnel->ppp_iface);
++
++	/* Flush initial LCP packet immediately */
++	pump_ssl_write(r);
++
++	while (!r->stop_fatal && !sig_received && !sig_reconnect_requested) {
++		struct pollfd pfds[3];
++		int pr;
++
++		pfds[0].fd = tunnel->ssl_socket;
++		pfds[0].events = POLLIN;
++		if (tx_buffered(r) > 0 || r->ssl_read_wants_write)
++			pfds[0].events |= POLLOUT;
++		pfds[0].revents = 0;
++
++		pfds[1].fd = tunnel->utun_fd;
++		pfds[1].events = 0;
++		if (tunnel->state == STATE_UP &&
++		    tx_buffered(r) < TLS_TX_DATA_WATERMARK)
++			pfds[1].events |= POLLIN;
++		if (r->utun_ring_count > 0)
++			pfds[1].events |= POLLOUT;
++		pfds[1].revents = 0;
++
++		pfds[2].fd = r->wake_pipe[0];
++		pfds[2].events = POLLIN;
++		pfds[2].revents = 0;
++
++		pr = poll(pfds, 3, 1000);
++		if (pr < 0) {
++			if (errno == EINTR)
++				continue;
++			log_error("poll() failed: %s\n", strerror(errno));
++			r->stop_reason = "poll_failed";
++			r->stop_fatal = 1;
++			break;
++		}
++
++		if (pfds[2].revents & POLLIN) {
++			uint8_t drain[32];
++
++			while (read(r->wake_pipe[0], drain, sizeof(drain)) > 0) {
++			}
++			if (sig_received) {
++				r->stop_reason = "local_signal";
++				break;
++			}
++			if (sig_reconnect_requested) {
++				log_info("Fast reconnect requested via SIGUSR1.\n");
++				r->stop_reason = "reconnect_requested";
++				break;
++			}
++		}
++
++		if (pfds[1].revents & POLLOUT)
++			utun_flush_deferred(r);
++
++		if (pfds[1].revents & POLLIN)
++			pump_utun_read(r);
++
++		if (pfds[0].revents & (POLLIN | POLLERR | POLLHUP)) {
++			if (r->ssl_write_wants_read)
++				pump_ssl_write(r);
++			pump_ssl_read(r);
++		}
++
++		if ((pfds[0].revents & POLLOUT) || tx_buffered(r) > 0) {
++			if (r->ssl_read_wants_write)
++				pump_ssl_read(r);
++			pump_ssl_write(r);
++		}
++
++		if (r->utun_ring_count > 0)
++			utun_flush_deferred(r);
++
++		handle_periodic_timers(r);
++		if (tx_buffered(r) > 0 && !r->stop_fatal)
++			pump_ssl_write(r);
++	}
++
++	/* Best-effort graceful LCP Terminate-Request on local disconnect */
++	if (sig_received && tunnel->state == STATE_UP && !r->stop_fatal) {
++		uint8_t *term_pkt = NULL;
++		size_t term_len = 0;
++
++		if (ppp_build_term_request(r->ppp_ctx->lcp_identifier++,
++		                           &term_pkt, &term_len) == 0) {
++			if (tx_enqueue_ppp_frame(r, term_pkt, term_len) == 0)
++				pump_ssl_write(r);
++			free(term_pkt);
++		}
++	}
++
++	if (sig_received)
++		log_info("YUYAN_UTUN_DOWN iface=%s reason=local_signal\n",
++		         tunnel->ppp_iface);
++	else
++		log_info("YUYAN_UTUN_DOWN iface=%s reason=%s\n",
++		         tunnel->ppp_iface, r->stop_reason);
++
++	if (orig_ssl_flags >= 0 && tunnel->ssl_socket >= 0)
++		(void)fcntl(tunnel->ssl_socket, F_SETFL, orig_ssl_flags);
++
++	ret = r->stop_fatal && !tunnel->ever_up ? 1 : 0;
++
++cleanup:
++	g_wake_pipe_write_fd = -1;
++	if (r->wake_pipe[0] >= 0)
++		close(r->wake_pipe[0]);
++	if (r->wake_pipe[1] >= 0)
++		close(r->wake_pipe[1]);
++	free(r);
++	return ret;
++}
++
++#else
++typedef int openfortivpn_io_utun_placeholder_t;
++#endif /* __APPLE__ */
 diff --git a/src/main.c b/src/main.c
-index fe265d7..35b1a07 100644
+index fe265d7..82ee2fb 100644
 --- a/src/main.c
 +++ b/src/main.c
-@@ -764,13 +764,18 @@ int main(int argc, char *argv[])
+@@ -763,14 +763,60 @@ int main(int argc, char *argv[])
+ 		}
  	}
  
- 	do {
+-	do {
 -		if (run_tunnel(&cfg) != 0)
-+		ret = run_tunnel(&cfg);
-+		if (ret != 0)
- 			ret = EXIT_FAILURE;
- 		else
- 			ret = EXIT_SUCCESS;
+-			ret = EXIT_FAILURE;
+-		else
+-			ret = EXIT_SUCCESS;
 -		if ((cfg.persistent > 0) && (get_sig_received() == 0))
-+		if ((cfg.persistent > 0) && (get_sig_received() == 0)
-+		    && (ret == EXIT_SUCCESS)) {
-+			log_info("Tunnel ended; reconnecting in %u seconds.\n", cfg.persistent);
- 			sleep(cfg.persistent);
+-			sleep(cfg.persistent);
 -	} while ((get_sig_received() == 0) && (cfg.persistent != 0));
-+		}
-+	} while ((get_sig_received() == 0) && (cfg.persistent != 0)
-+	         && (ret == EXIT_SUCCESS));
++	{
++		unsigned int retry_delay = cfg.persistent;
++		unsigned int consecutive_failures = 0;
++		int has_connected_once = 0;
++
++		do {
++			int tunnel_ret = run_tunnel(&cfg);
++			int should_retry = 0;
++
++			if (tunnel_ret == 0) {
++				ret = EXIT_SUCCESS;
++				has_connected_once = 1;
++				consecutive_failures = 0;
++				retry_delay = cfg.persistent;
++				should_retry = (cfg.persistent > 0) && (get_sig_received() == 0);
++			} else if (tunnel_ret == 1 && has_connected_once &&
++			           cfg.persistent > 0 && get_sig_received() == 0 &&
++			           consecutive_failures < 8) {
++				ret = EXIT_FAILURE;
++				consecutive_failures++;
++				retry_delay = consecutive_failures == 1 ? cfg.persistent : retry_delay * 2;
++				if (retry_delay < 3)
++					retry_delay = 3;
++				if (retry_delay > 30)
++					retry_delay = 30;
++				should_retry = 1;
++			} else {
++				ret = EXIT_FAILURE;
++				should_retry = 0;
++			}
++
++			if (!should_retry)
++				break;
++
++#ifdef __APPLE__
++			if (consume_reconnect_requested()) {
++				retry_delay = cfg.persistent;
++				log_info("Tunnel ended; fast reconnecting immediately.\n");
++				usleep(200000);
++				continue;
++			}
++#endif
++			log_info("Tunnel ended; reconnecting in %u seconds.\n", retry_delay);
++			for (unsigned int elapsed = 0;
++			     elapsed < retry_delay * 5 && get_sig_received() == 0;
++			     elapsed++) {
++#ifdef __APPLE__
++				if (peek_reconnect_requested())
++					break;
++#endif
++				usleep(200000);
++			}
++		} while ((get_sig_received() == 0) && (cfg.persistent != 0));
++	}
  
  	goto exit;
  
+diff --git a/src/ppp.c b/src/ppp.c
+new file mode 100644
+index 0000000..d214be7
+--- /dev/null
++++ b/src/ppp.c
+@@ -0,0 +1,532 @@
++/*
++ *  Copyright (c) 2015 Adrien Vergé
++ *
++ *  This program is free software: you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License as published by
++ *  the Free Software Foundation, either version 3 of the License, or
++ *  (at your option) any later version.
++ */
++
++#include "ppp.h"
++
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++
++static int build_control_packet(uint16_t protocol, uint8_t code, uint8_t id,
++                                const uint8_t *options, size_t opt_len,
++                                uint8_t **out, size_t *out_len)
++{
++	size_t pkt_len = 2 + 4 + opt_len;
++	uint16_t ctrl_len = (uint16_t)(4 + opt_len);
++	uint8_t *pkt;
++
++	pkt = malloc(pkt_len);
++	if (!pkt)
++		return -1;
++
++	pkt[0] = (uint8_t)(protocol >> 8);
++	pkt[1] = (uint8_t)(protocol & 0xff);
++	pkt[2] = code;
++	pkt[3] = id;
++	pkt[4] = (uint8_t)(ctrl_len >> 8);
++	pkt[5] = (uint8_t)(ctrl_len & 0xff);
++
++	if (options && opt_len > 0)
++		memcpy(&pkt[6], options, opt_len);
++
++	*out = pkt;
++	*out_len = pkt_len;
++	return 0;
++}
++
++static int build_echo_reply(uint8_t id, uint32_t magic,
++                            uint8_t **out, size_t *out_len)
++{
++	uint8_t magic_bytes[4];
++
++	magic_bytes[0] = (uint8_t)(magic >> 24);
++	magic_bytes[1] = (uint8_t)(magic >> 16);
++	magic_bytes[2] = (uint8_t)(magic >> 8);
++	magic_bytes[3] = (uint8_t)(magic);
++	return build_control_packet(PPP_PROTO_LCP, PPP_CODE_ECHO_REP, id,
++	                            magic_bytes, sizeof(magic_bytes),
++	                            out, out_len);
++}
++
++int ppp_build_echo_request(uint8_t id, uint32_t magic,
++                           uint8_t **out_data, size_t *out_len)
++{
++	uint8_t magic_bytes[4];
++
++	magic_bytes[0] = (uint8_t)(magic >> 24);
++	magic_bytes[1] = (uint8_t)(magic >> 16);
++	magic_bytes[2] = (uint8_t)(magic >> 8);
++	magic_bytes[3] = (uint8_t)(magic);
++	return build_control_packet(PPP_PROTO_LCP, PPP_CODE_ECHO_REQ, id,
++	                            magic_bytes, sizeof(magic_bytes),
++	                            out_data, out_len);
++}
++
++int ppp_build_term_request(uint8_t id,
++                           uint8_t **out_data, size_t *out_len)
++{
++	return build_control_packet(PPP_PROTO_LCP, PPP_CODE_TERM_REQ, id,
++	                            NULL, 0, out_data, out_len);
++}
++
++void ppp_init(struct ppp_context *ctx)
++{
++	memset(ctx, 0, sizeof(*ctx));
++	ctx->state = PPP_STATE_INITIAL;
++	ctx->lcp_identifier = 1;
++	ctx->ipcp_identifier = 1;
++	ctx->mru = 1354;
++	ctx->asyncmap = 0;
++	ctx->magic_number = ((uint32_t)time(NULL) ^ ((uint32_t)getpid() << 16) ^ 0xDEADBEEFu);
++	if (ctx->magic_number == 0)
++		ctx->magic_number = 0x59555941u;
++}
++
++int ppp_start_negotiation(struct ppp_context *ctx,
++                          uint8_t **out_data, size_t *out_len)
++{
++	uint8_t options[16];
++	size_t off = 0;
++
++	options[off++] = LCP_OPT_MRU;
++	options[off++] = 4;
++	options[off++] = (uint8_t)(ctx->mru >> 8);
++	options[off++] = (uint8_t)(ctx->mru & 0xff);
++
++	options[off++] = LCP_OPT_ACCM;
++	options[off++] = 6;
++	options[off++] = 0;
++	options[off++] = 0;
++	options[off++] = 0;
++	options[off++] = 0;
++
++	options[off++] = LCP_OPT_MAGIC;
++	options[off++] = 6;
++	options[off++] = (uint8_t)(ctx->magic_number >> 24);
++	options[off++] = (uint8_t)(ctx->magic_number >> 16);
++	options[off++] = (uint8_t)(ctx->magic_number >> 8);
++	options[off++] = (uint8_t)(ctx->magic_number);
++
++	ctx->state = PPP_STATE_LCP_SENT;
++
++	return build_control_packet(PPP_PROTO_LCP, PPP_CODE_CONF_REQ,
++	                            ctx->lcp_identifier++, options, off,
++	                            out_data, out_len);
++}
++
++static size_t build_ipcp_options(const struct ppp_context *ctx,
++                                 uint8_t ipcp_opts[18],
++                                 int include_ip)
++{
++	size_t off = 0;
++
++	if (include_ip) {
++		ipcp_opts[off++] = IPCP_OPT_IP_ADDR;
++		ipcp_opts[off++] = 6;
++		memcpy(&ipcp_opts[off], &ctx->local_ip, 4);
++		off += 4;
++	}
++	if (!ctx->dns_pri_rejected) {
++		ipcp_opts[off++] = IPCP_OPT_DNS_PRI;
++		ipcp_opts[off++] = 6;
++		memcpy(&ipcp_opts[off], &ctx->dns_primary, 4);
++		off += 4;
++	}
++	if (!ctx->dns_sec_rejected) {
++		ipcp_opts[off++] = IPCP_OPT_DNS_SEC;
++		ipcp_opts[off++] = 6;
++		memcpy(&ipcp_opts[off], &ctx->dns_secondary, 4);
++		off += 4;
++	}
++	return off;
++}
++
++static int handle_lcp(struct ppp_context *ctx,
++                      const uint8_t *payload, size_t payload_len,
++                      uint8_t **response, size_t *resp_len)
++{
++	uint8_t code, id;
++	uint16_t pkt_length;
++
++	*response = NULL;
++	*resp_len = 0;
++
++	if (payload_len < 4)
++		return PPP_RET_ERROR;
++
++	code = payload[0];
++	id = payload[1];
++	pkt_length = (uint16_t)(((uint16_t)payload[2] << 8) | payload[3]);
++
++	if (pkt_length < 4 || pkt_length > payload_len)
++		return PPP_RET_ERROR;
++
++	switch (code) {
++	case PPP_CODE_CONF_REQ: {
++		const uint8_t *opts = &payload[4];
++		size_t opts_len = pkt_length - 4;
++		uint8_t *reject_buf = NULL;
++		size_t reject_len = 0;
++		size_t pos = 0;
++
++		while (pos < opts_len) {
++			uint8_t opt_type, opt_len_val;
++
++			if (pos + 2 > opts_len)
++				break;
++			opt_type = opts[pos];
++			opt_len_val = opts[pos + 1];
++			if (opt_len_val < 2 || pos + opt_len_val > opts_len)
++				break;
++
++			if (opt_type == LCP_OPT_AUTH ||
++			    opt_type == LCP_OPT_PFC ||
++			    opt_type == LCP_OPT_ACFC) {
++				uint8_t *tmp = realloc(reject_buf,
++				                       reject_len + opt_len_val);
++				if (!tmp) {
++					free(reject_buf);
++					return PPP_RET_ERROR;
++				}
++				reject_buf = tmp;
++				memcpy(&reject_buf[reject_len],
++				       &opts[pos], opt_len_val);
++				reject_len += opt_len_val;
++			}
++			pos += opt_len_val;
++		}
++
++		if (reject_len > 0) {
++			int ret = build_control_packet(PPP_PROTO_LCP,
++			                               PPP_CODE_CONF_REJ, id,
++			                               reject_buf, reject_len,
++			                               response, resp_len);
++			free(reject_buf);
++			return ret < 0 ? PPP_RET_ERROR : PPP_RET_OK;
++		}
++		free(reject_buf);
++
++		return build_control_packet(PPP_PROTO_LCP,
++		                            PPP_CODE_CONF_ACK, id,
++		                            opts, opts_len,
++		                            response, resp_len) < 0
++		       ? PPP_RET_ERROR : PPP_RET_OK;
++	}
++
++	case PPP_CODE_CONF_ACK:
++		if (ctx->state == PPP_STATE_LCP_SENT ||
++		    ctx->state == PPP_STATE_INITIAL) {
++			uint8_t ipcp_opts[18];
++			size_t off;
++
++			ctx->state = PPP_STATE_IPCP_SENT;
++			off = build_ipcp_options(ctx, ipcp_opts, 1);
++
++			return build_control_packet(PPP_PROTO_IPCP,
++			                            PPP_CODE_CONF_REQ,
++			                            ctx->ipcp_identifier++,
++			                            ipcp_opts, off,
++			                            response, resp_len) < 0
++			       ? PPP_RET_ERROR : PPP_RET_OK;
++		}
++		return PPP_RET_OK;
++
++	case PPP_CODE_CONF_NAK: {
++		const uint8_t *opts = &payload[4];
++		size_t opts_len = pkt_length - 4;
++		size_t pos = 0;
++
++		while (pos + 2 <= opts_len) {
++			uint8_t opt_type = opts[pos];
++			uint8_t opt_len_val = opts[pos + 1];
++
++			if (opt_len_val < 2 || pos + opt_len_val > opts_len)
++				break;
++			if (opt_type == LCP_OPT_MRU && opt_len_val >= 4) {
++				uint16_t suggested =
++				        (uint16_t)(((uint16_t)opts[pos + 2] << 8) | opts[pos + 3]);
++				if (suggested >= 576 && suggested <= 1500)
++					ctx->mru = suggested;
++			}
++			pos += opt_len_val;
++		}
++		return build_control_packet(PPP_PROTO_LCP,
++		                            PPP_CODE_CONF_REQ,
++		                            ctx->lcp_identifier++,
++		                            opts, opts_len,
++		                            response, resp_len) < 0
++		       ? PPP_RET_ERROR : PPP_RET_OK;
++	}
++
++	case PPP_CODE_CONF_REJ: {
++		uint8_t min_opts[4];
++
++		min_opts[0] = LCP_OPT_MRU;
++		min_opts[1] = 4;
++		min_opts[2] = (uint8_t)(ctx->mru >> 8);
++		min_opts[3] = (uint8_t)(ctx->mru & 0xff);
++
++		return build_control_packet(PPP_PROTO_LCP,
++		                            PPP_CODE_CONF_REQ,
++		                            ctx->lcp_identifier++,
++		                            min_opts, sizeof(min_opts),
++		                            response, resp_len) < 0
++		       ? PPP_RET_ERROR : PPP_RET_OK;
++	}
++
++	case PPP_CODE_TERM_REQ:
++		ctx->state = PPP_STATE_TERMINATED;
++		if (build_control_packet(PPP_PROTO_LCP, PPP_CODE_TERM_ACK,
++		                         id, NULL, 0,
++		                         response, resp_len) < 0)
++			return PPP_RET_ERROR;
++		return PPP_RET_TERMINATED;
++
++	case PPP_CODE_TERM_ACK:
++		ctx->state = PPP_STATE_TERMINATED;
++		return PPP_RET_TERMINATED;
++
++	case PPP_CODE_ECHO_REQ:
++		return build_echo_reply(id, ctx->magic_number,
++		                        response, resp_len) < 0
++		       ? PPP_RET_ERROR : PPP_RET_OK;
++
++	case PPP_CODE_ECHO_REP:
++		ctx->echo_replies++;
++		return PPP_RET_ECHO_REPLY;
++
++	case PPP_CODE_CODE_REJ:
++	case PPP_CODE_PROTO_REJ:
++	default:
++		return PPP_RET_OK;
++	}
++}
++
++static int handle_ipcp(struct ppp_context *ctx,
++                       const uint8_t *payload, size_t payload_len,
++                       uint8_t **response, size_t *resp_len)
++{
++	uint8_t code, id;
++	uint16_t pkt_length;
++
++	*response = NULL;
++	*resp_len = 0;
++
++	if (payload_len < 4)
++		return PPP_RET_ERROR;
++
++	code = payload[0];
++	id = payload[1];
++	pkt_length = (uint16_t)(((uint16_t)payload[2] << 8) | payload[3]);
++
++	if (pkt_length < 4 || pkt_length > payload_len)
++		return PPP_RET_ERROR;
++
++	switch (code) {
++	case PPP_CODE_CONF_REQ: {
++		const uint8_t *opts = &payload[4];
++		size_t opts_len = pkt_length - 4;
++		size_t pos = 0;
++
++		while (pos < opts_len) {
++			uint8_t opt_type, opt_len_val;
++
++			if (pos + 2 > opts_len)
++				break;
++			opt_type = opts[pos];
++			opt_len_val = opts[pos + 1];
++			if (opt_len_val < 2 || pos + opt_len_val > opts_len)
++				break;
++
++			if (opt_type == IPCP_OPT_IP_ADDR && opt_len_val >= 6)
++				memcpy(&ctx->peer_ip, &opts[pos + 2], 4);
++			pos += opt_len_val;
++		}
++
++		return build_control_packet(PPP_PROTO_IPCP,
++		                            PPP_CODE_CONF_ACK, id,
++		                            opts, opts_len,
++		                            response, resp_len) < 0
++		       ? PPP_RET_ERROR : PPP_RET_OK;
++	}
++
++	case PPP_CODE_CONF_ACK:
++		if (ctx->state == PPP_STATE_IPCP_SENT) {
++			ctx->state = PPP_STATE_IPCP_OPEN;
++			ctx->negotiation_complete = 1;
++			return PPP_RET_NEGOTIATE;
++		}
++		return PPP_RET_OK;
++
++	case PPP_CODE_CONF_NAK: {
++		const uint8_t *opts = &payload[4];
++		size_t opts_len = pkt_length - 4;
++		size_t pos = 0;
++		uint8_t ipcp_opts[18];
++		size_t off;
++
++		while (pos < opts_len) {
++			uint8_t opt_type, opt_len_val;
++
++			if (pos + 2 > opts_len)
++				break;
++			opt_type = opts[pos];
++			opt_len_val = opts[pos + 1];
++			if (opt_len_val < 2 || pos + opt_len_val > opts_len)
++				break;
++
++			if (opt_type == IPCP_OPT_IP_ADDR && opt_len_val >= 6)
++				memcpy(&ctx->local_ip, &opts[pos + 2], 4);
++			else if (opt_type == IPCP_OPT_DNS_PRI && opt_len_val >= 6)
++				memcpy(&ctx->dns_primary, &opts[pos + 2], 4);
++			else if (opt_type == IPCP_OPT_DNS_SEC && opt_len_val >= 6)
++				memcpy(&ctx->dns_secondary, &opts[pos + 2], 4);
++
++			pos += opt_len_val;
++		}
++
++		off = build_ipcp_options(ctx, ipcp_opts, 1);
++
++		return build_control_packet(PPP_PROTO_IPCP,
++		                            PPP_CODE_CONF_REQ,
++		                            ctx->ipcp_identifier++,
++		                            ipcp_opts, off,
++		                            response, resp_len) < 0
++		       ? PPP_RET_ERROR : PPP_RET_OK;
++	}
++
++	case PPP_CODE_CONF_REJ: {
++		const uint8_t *rej_opts = &payload[4];
++		size_t rej_len = pkt_length - 4;
++		uint8_t ipcp_opts[18];
++		size_t off;
++		int ip_rejected = 0;
++		size_t pos = 0;
++
++		while (pos < rej_len) {
++			uint8_t opt_type, opt_len_val;
++
++			if (pos + 2 > rej_len)
++				break;
++			opt_type = rej_opts[pos];
++			opt_len_val = rej_opts[pos + 1];
++			if (opt_len_val < 2 || pos + opt_len_val > rej_len)
++				break;
++
++			if (opt_type == IPCP_OPT_IP_ADDR)
++				ip_rejected = 1;
++			else if (opt_type == IPCP_OPT_DNS_PRI)
++				ctx->dns_pri_rejected = 1;
++			else if (opt_type == IPCP_OPT_DNS_SEC)
++				ctx->dns_sec_rejected = 1;
++
++			pos += opt_len_val;
++		}
++
++		off = build_ipcp_options(ctx, ipcp_opts, !ip_rejected);
++
++		return build_control_packet(PPP_PROTO_IPCP,
++		                            PPP_CODE_CONF_REQ,
++		                            ctx->ipcp_identifier++,
++		                            ipcp_opts, off,
++		                            response, resp_len) < 0
++		       ? PPP_RET_ERROR : PPP_RET_OK;
++	}
++
++	case PPP_CODE_TERM_REQ:
++		ctx->state = PPP_STATE_TERMINATED;
++		if (build_control_packet(PPP_PROTO_IPCP, PPP_CODE_TERM_ACK,
++		                         id, NULL, 0,
++		                         response, resp_len) < 0)
++			return PPP_RET_ERROR;
++		return PPP_RET_TERMINATED;
++
++	case PPP_CODE_TERM_ACK:
++		ctx->state = PPP_STATE_TERMINATED;
++		return PPP_RET_TERMINATED;
++
++	default:
++		return PPP_RET_OK;
++	}
++}
++
++int ppp_process_incoming(struct ppp_context *ctx,
++                         const uint8_t *ppp_data, size_t ppp_len,
++                         uint8_t **response, size_t *resp_len,
++                         uint8_t **ip_payload, size_t *ip_len)
++{
++	uint16_t protocol;
++
++	*response = NULL;
++	*resp_len = 0;
++	*ip_payload = NULL;
++	*ip_len = 0;
++
++	if (ppp_len < 2)
++		return PPP_RET_ERROR;
++
++	protocol = (uint16_t)(((uint16_t)ppp_data[0] << 8) | ppp_data[1]);
++
++	switch (protocol) {
++	case PPP_PROTO_LCP:
++		return handle_lcp(ctx, &ppp_data[2], ppp_len - 2,
++		                  response, resp_len);
++
++	case PPP_PROTO_IPCP:
++		return handle_ipcp(ctx, &ppp_data[2], ppp_len - 2,
++		                   response, resp_len);
++
++	case PPP_PROTO_IP: {
++		size_t data_len = ppp_len - 2;
++
++		if (data_len == 0)
++			return PPP_RET_OK;
++
++		*ip_payload = malloc(data_len);
++		if (!*ip_payload)
++			return PPP_RET_ERROR;
++		memcpy(*ip_payload, &ppp_data[2], data_len);
++		*ip_len = data_len;
++		return PPP_RET_IP_PACKET;
++	}
++
++	default: {
++		size_t rej_data_len = ppp_len;
++
++		if (rej_data_len > 1500)
++			rej_data_len = 1500;
++		return build_control_packet(PPP_PROTO_LCP,
++		                            PPP_CODE_PROTO_REJ,
++		                            ctx->lcp_identifier++,
++		                            ppp_data, rej_data_len,
++		                            response, resp_len) < 0
++		       ? PPP_RET_ERROR : PPP_RET_OK;
++	}
++	}
++}
++
++int ppp_encapsulate_ip(const uint8_t *ip_data, size_t ip_len,
++                       uint8_t **ppp_data, size_t *ppp_len)
++{
++	size_t total_len = 2 + ip_len;
++	uint8_t *pkt;
++
++	pkt = malloc(total_len);
++	if (!pkt)
++		return -1;
++
++	pkt[0] = (uint8_t)(PPP_PROTO_IP >> 8);
++	pkt[1] = (uint8_t)(PPP_PROTO_IP & 0xff);
++	memcpy(&pkt[2], ip_data, ip_len);
++
++	*ppp_data = pkt;
++	*ppp_len = total_len;
++	return 0;
++}
+diff --git a/src/ppp.h b/src/ppp.h
+new file mode 100644
+index 0000000..d94c254
+--- /dev/null
++++ b/src/ppp.h
+@@ -0,0 +1,99 @@
++/*
++ *  Copyright (c) 2015 Adrien Vergé
++ *
++ *  This program is free software: you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License as published by
++ *  the Free Software Foundation, either version 3 of the License, or
++ *  (at your option) any later version.
++ */
++
++#ifndef OPENFORTIVPN_PPP_H
++#define OPENFORTIVPN_PPP_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++/* PPP Protocol IDs */
++#define PPP_PROTO_LCP   0xc021
++#define PPP_PROTO_IPCP  0x8021
++#define PPP_PROTO_IP    0x0021
++
++/* PPP Control Codes (RFC 1661) */
++#define PPP_CODE_CONF_REQ     1
++#define PPP_CODE_CONF_ACK     2
++#define PPP_CODE_CONF_NAK     3
++#define PPP_CODE_CONF_REJ     4
++#define PPP_CODE_TERM_REQ     5
++#define PPP_CODE_TERM_ACK     6
++#define PPP_CODE_CODE_REJ     7
++#define PPP_CODE_PROTO_REJ    8
++#define PPP_CODE_ECHO_REQ     9
++#define PPP_CODE_ECHO_REP    10
++
++/* LCP Option Types (RFC 1661) */
++#define LCP_OPT_MRU           1
++#define LCP_OPT_ACCM          2
++#define LCP_OPT_AUTH          3
++#define LCP_OPT_MAGIC         5
++#define LCP_OPT_PFC           7
++#define LCP_OPT_ACFC          8
++
++/* IPCP Option Types (RFC 1332) */
++#define IPCP_OPT_IP_ADDR      3
++#define IPCP_OPT_DNS_PRI    129
++#define IPCP_OPT_DNS_SEC    131
++
++enum ppp_state {
++	PPP_STATE_INITIAL,
++	PPP_STATE_LCP_SENT,
++	PPP_STATE_LCP_OPEN,
++	PPP_STATE_IPCP_SENT,
++	PPP_STATE_IPCP_OPEN,
++	PPP_STATE_TERMINATED
++};
++
++/* Return codes for ppp_process_incoming */
++#define PPP_RET_OK           0
++#define PPP_RET_IP_PACKET    1
++#define PPP_RET_NEGOTIATE    2
++#define PPP_RET_ECHO_REPLY   3
++#define PPP_RET_TERMINATED  -1
++#define PPP_RET_ERROR       -2
++
++struct ppp_context {
++	enum ppp_state state;
++	uint8_t lcp_identifier;
++	uint8_t ipcp_identifier;
++	uint16_t mru;
++	uint32_t asyncmap;
++	uint32_t magic_number;
++	uint32_t local_ip;          /* Network byte order */
++	uint32_t peer_ip;           /* Network byte order */
++	uint32_t dns_primary;       /* Network byte order */
++	uint32_t dns_secondary;     /* Network byte order */
++	int dns_pri_rejected;
++	int dns_sec_rejected;
++	int negotiation_complete;
++	unsigned int echo_replies;
++};
++
++void ppp_init(struct ppp_context *ctx);
++
++int ppp_start_negotiation(struct ppp_context *ctx,
++                          uint8_t **out_data, size_t *out_len);
++
++int ppp_build_echo_request(uint8_t id, uint32_t magic,
++                           uint8_t **out_data, size_t *out_len);
++
++int ppp_build_term_request(uint8_t id,
++                           uint8_t **out_data, size_t *out_len);
++
++int ppp_process_incoming(struct ppp_context *ctx,
++                         const uint8_t *ppp_data, size_t ppp_len,
++                         uint8_t **response, size_t *resp_len,
++                         uint8_t **ip_payload, size_t *ip_len);
++
++int ppp_encapsulate_ip(const uint8_t *ip_data, size_t ip_len,
++                       uint8_t **ppp_data, size_t *ppp_len);
++
++#endif /* OPENFORTIVPN_PPP_H */
 diff --git a/src/tunnel.c b/src/tunnel.c
-index 48ec196..a56e875 100644
+index 857430b..a7d6f0b 100644
 --- a/src/tunnel.c
 +++ b/src/tunnel.c
-@@ -77,6 +77,50 @@ struct ofv_varr {
- 	const char **data;	// NULL terminated
- };
+@@ -30,6 +30,10 @@
+ #include "http.h"
+ #include "log.h"
+ #include "userinput.h"
++#ifdef __APPLE__
++#include "ppp.h"
++#include "utun_macos.h"
++#endif
  
-+#define YUYAN_TCP_KEEPALIVE_IDLE_SECONDS 30
-+#define YUYAN_TCP_KEEPALIVE_INTERVAL_SECONDS 10
-+#define YUYAN_TCP_KEEPALIVE_PROBES 4
+ #include <openssl/err.h>
+ #if OPENSSL_VERSION_NUMBER < 0x30000000L
+@@ -71,6 +75,60 @@
+ #include <assert.h>
+ 
+ 
++#define YUYAN_TCP_KEEPALIVE_IDLE_SECONDS     15
++#define YUYAN_TCP_KEEPALIVE_INTERVAL_SECONDS 5
++#define YUYAN_TCP_KEEPALIVE_PROBES           3
++#define YUYAN_TCP_SOCKBUF_BYTES              (256 * 1024)
 +
-+/** 启用内核 TCP 保活，降低 NAT、TUN 重载和短时断网造成的半开连接风险。 */
-+static void configure_tcp_keepalive(int handle)
++/** 调优内核 TCP 缓冲区与保活参数，提升吞吐并缩短弱网/切网死链检测时间。 */
++static void configure_tcp_socket(int handle)
 +{
 +	const int enabled = 1;
 +	const int idle = YUYAN_TCP_KEEPALIVE_IDLE_SECONDS;
 +	const int interval = YUYAN_TCP_KEEPALIVE_INTERVAL_SECONDS;
 +	const int probes = YUYAN_TCP_KEEPALIVE_PROBES;
++	const int buf_sz = YUYAN_TCP_SOCKBUF_BYTES;
++
++	if (setsockopt(handle, SOL_SOCKET, SO_SNDBUF,
++	               (const char *)&buf_sz, sizeof(buf_sz)) != 0)
++		log_debug("setsockopt SO_SNDBUF=%d: %s\n", buf_sz, strerror(errno));
++	if (setsockopt(handle, SOL_SOCKET, SO_RCVBUF,
++	               (const char *)&buf_sz, sizeof(buf_sz)) != 0)
++		log_debug("setsockopt SO_RCVBUF=%d: %s\n", buf_sz, strerror(errno));
 +
 +	if (setsockopt(handle, SOL_SOCKET, SO_KEEPALIVE,
-+	               (const char *) &enabled, sizeof(enabled))) {
++	               (const char *)&enabled, sizeof(enabled))) {
 +		log_warn("setsockopt SO_KEEPALIVE: %s\n", strerror(errno));
 +		return;
 +	}
 +
 +#if defined(TCP_KEEPALIVE)
 +	if (setsockopt(handle, IPPROTO_TCP, TCP_KEEPALIVE,
-+	               (const char *) &idle, sizeof(idle)))
++	               (const char *)&idle, sizeof(idle)))
 +		log_warn("setsockopt TCP_KEEPALIVE: %s\n", strerror(errno));
 +#elif defined(TCP_KEEPIDLE)
 +	if (setsockopt(handle, IPPROTO_TCP, TCP_KEEPIDLE,
-+	               (const char *) &idle, sizeof(idle)))
++	               (const char *)&idle, sizeof(idle)))
 +		log_warn("setsockopt TCP_KEEPIDLE: %s\n", strerror(errno));
 +#endif
 +
 +#if defined(TCP_KEEPINTVL)
 +	if (setsockopt(handle, IPPROTO_TCP, TCP_KEEPINTVL,
-+	               (const char *) &interval, sizeof(interval)))
++	               (const char *)&interval, sizeof(interval)))
 +		log_warn("setsockopt TCP_KEEPINTVL: %s\n", strerror(errno));
 +#endif
 +
 +#if defined(TCP_KEEPCNT)
 +	if (setsockopt(handle, IPPROTO_TCP, TCP_KEEPCNT,
-+	               (const char *) &probes, sizeof(probes)))
++	               (const char *)&probes, sizeof(probes)))
 +		log_warn("setsockopt TCP_KEEPCNT: %s\n", strerror(errno));
 +#endif
 +
@@ -190,48 +1702,627 @@ index 48ec196..a56e875 100644
 +	         idle, interval, probes);
 +}
 +
- static int ofv_append_varr(struct ofv_varr *p, const char *x)
++#ifndef __APPLE__
+ struct ofv_varr {
+ 	unsigned int cap;	// current capacity
+ 	unsigned int off;	// next slot to write, always < max(cap - 1, 1)
+@@ -108,11 +166,13 @@ static int ofv_append_varr(struct ofv_varr *p, const char *x)
+ 	p->data[++p->off] = NULL;
+ 	return 0;
+ }
++#endif /* !__APPLE__ */
+ 
+ static int on_ppp_if_up(struct tunnel *tunnel)
  {
- 	if (p->off + 1 >= p->cap) {
-@@ -298,6 +342,8 @@ static int pppd_run(struct tunnel *tunnel)
- 				"receive-all",
- 				"nodefaultroute",
- 				"nodetach",
-+				"lcp-echo-interval", "25",
-+				"lcp-echo-failure", "4",
- 				"lcp-max-configure", "40",
- 				"mru", "1354"
- 			};
-@@ -654,6 +700,7 @@ static int tcp_connect(struct tunnel *tunnel)
+ 	log_info("Interface %s is UP.\n", tunnel->ppp_iface);
+ 
++#ifndef __APPLE__
+ 	{
+ 		/* Drop invalid route by pppd (or tun) in all cases. */
+ 		int ret = ipv4_drop_wrong_route(tunnel);
+@@ -120,6 +180,7 @@ static int on_ppp_if_up(struct tunnel *tunnel)
+ 		if (ret != 0)
+ 			log_warn("Issue occurs while checking for wrong route, continuing anyway.\n");
+ 	}
++#endif
+ 
+ 	if (tunnel->config->set_routes) {
+ 		int ret;
+@@ -167,6 +228,7 @@ static int on_ppp_if_down(struct tunnel *tunnel)
+ 	return 0;
+ }
+ 
++#ifndef __APPLE__
+ static int pppd_run(struct tunnel *tunnel)
+ {
+ 	pid_t pid;
+@@ -570,6 +632,7 @@ static int pppd_terminate(struct tunnel *tunnel)
+ 
+ 	return 0;
+ }
++#endif /* !__APPLE__ */
+ 
+ int ppp_interface_is_up(struct tunnel *tunnel)
+ {
+@@ -654,6 +717,7 @@ static int tcp_connect(struct tunnel *tunnel)
  		log_error("socket: %s\n", strerror(errno));
  		goto err_socket;
  	}
-+	configure_tcp_keepalive(handle);
++	configure_tcp_socket(handle);
  
  	if (iface_len == IF_NAMESIZE) {
  		log_error("socket: Too long iface name\n");
-@@ -1350,6 +1397,7 @@ err_tcp_connect:
+@@ -1350,9 +1414,17 @@ err_tcp_connect:
  int run_tunnel(struct vpn_config *config)
  {
  	int ret;
-+	int tunnel_established = 0;
++#ifdef __APPLE__
++	struct ppp_context ppp_ctx;
++#endif
  	struct tunnel tunnel = {
  		.config = config,
  		.state = STATE_DOWN,
-@@ -1435,6 +1483,7 @@ int run_tunnel(struct vpn_config *config)
++#ifdef __APPLE__
++		.utun_fd = -1,
++		.ppp_ctx = NULL,
++#endif
++		.ever_up = 0,
+ 		.ssl_socket = -1,
+ 		.ssl_context = NULL,
+ 		.ssl_handle = NULL,
+@@ -1363,17 +1435,26 @@ int run_tunnel(struct vpn_config *config)
+ 		.on_ppp_if_down = on_ppp_if_down
+ 	};
+ 
++#ifdef __APPLE__
++	ppp_init(&ppp_ctx);
++	tunnel.ppp_ctx = &ppp_ctx;
++#endif
++
+ 	// Step 0: get gateway host IP
+ 	log_debug("Resolving gateway host ip\n");
+ 	ret = get_gateway_host_ip(&tunnel);
+-	if (ret)
++	if (ret) {
++		ret = 1;
+ 		goto err_tunnel;
++	}
+ 
+ 	// Step 1: open a TLS connection to the gateway
+ 	log_debug("Establishing TLS connection\n");
+ 	ret = ssl_connect(&tunnel);
+-	if (ret)
++	if (ret) {
++		ret = 1;
+ 		goto err_tunnel;
++	}
+ 	log_info("Connected to gateway.\n");
+ 
+ 	// Step 2: connect to the HTTP interface and authenticate to get a
+@@ -1385,7 +1466,7 @@ int run_tunnel(struct vpn_config *config)
+ 	if (ret != 1) {
+ 		log_error("Could not authenticate to gateway. Please check the password, client certificate, etc.\n");
+ 		log_debug("%s (%d)\n", err_http_str(ret), ret);
+-		ret = 1;
++		ret = 2; /* Non-retryable authentication failure */
+ 		goto err_tunnel;
+ 	}
+ 	log_info("Authenticated.\n");
+@@ -1401,8 +1482,10 @@ int run_tunnel(struct vpn_config *config)
+ 	log_info("Remote gateway has allocated a VPN.\n");
+ 
+ 	ret = ssl_connect(&tunnel);
+-	if (ret)
++	if (ret) {
++		ret = 1;
+ 		goto err_tunnel;
++	}
+ 
+ 	// Step 3: get configuration
+ 	log_debug("Retrieving configuration\n");
+@@ -1415,15 +1498,26 @@ int run_tunnel(struct vpn_config *config)
+ 			log_error("Could not get VPN configuration (%s, stage: fortisslvpn_xml).\n",
+ 			          err_http_str(ret));
+ 		}
+-		ret = 1;
++		ret = 2; /* Non-retryable configuration failure */
+ 		goto err_tunnel;
+ 	}
+ 
+-	// Step 4: run a pppd process
++	// Step 4: create native utun (macOS) or spawn pppd (other Unix)
+ 	log_debug("Establishing the tunnel\n");
++#ifdef __APPLE__
++	tunnel.utun_fd = utun_macos_create(tunnel.ppp_iface, sizeof(tunnel.ppp_iface));
++	if (tunnel.utun_fd < 0) {
++		log_error("Failed to create macOS utun interface.\n");
++		ret = 2;
++		goto err_tunnel;
++	}
++#else
+ 	ret = pppd_run(&tunnel);
+-	if (ret)
++	if (ret) {
++		ret = 2;
+ 		goto err_tunnel;
++	}
++#endif
+ 
+ 	// Step 5: ask gateway to start tunneling
+ 	log_debug("Switch to tunneling mode\n");
+@@ -1434,14 +1528,17 @@ int run_tunnel(struct vpn_config *config)
+ 	                tunnel.cookie);
+ 	if (ret != 1) {
+ 		log_error("Could not start tunnel (%s).\n", err_http_str(ret));
++		ret = 1;
+ 		goto err_start_tunnel;
+ 	}
+ 
  	tunnel.state = STATE_CONNECTING;
  
- 	// Step 6: perform io between pppd and the gateway, while tunnel is up
-+	tunnel_established = 1;
+-	// Step 6: perform io between pppd and the gateway, while tunnel is up
++	// Step 6: perform io between utun/pppd and the gateway, while tunnel is up
  	log_debug("Starting IO through the tunnel\n");
- 	io_loop(&tunnel);
+-	io_loop(&tunnel);
++	ret = io_loop(&tunnel);
++	if (tunnel.state == STATE_UP)
++		tunnel.ever_up = 1;
  
-@@ -1447,6 +1496,8 @@ int run_tunnel(struct vpn_config *config)
+ 	log_debug("Disconnecting\n");
+ 	if (tunnel.state == STATE_UP)
+@@ -1451,11 +1548,22 @@ int run_tunnel(struct vpn_config *config)
+ 	tunnel.state = STATE_DISCONNECTING;
  
  err_start_tunnel:
++#ifdef __APPLE__
++	utun_macos_destroy(tunnel.utun_fd);
++	tunnel.utun_fd = -1;
++	log_info("Destroyed macOS utun interface %s.\n", tunnel.ppp_iface);
++	if ((tunnel.ever_up || peek_reconnect_requested()) && get_sig_received() == 0)
++		ret = 0;
++#else
  	ret = pppd_terminate(&tunnel);
-+	if (tunnel_established && get_sig_received() == 0)
++	if (tunnel.ever_up && get_sig_received() == 0)
 +		ret = 0;
  	log_info("Terminated %s.\n", PPP_DAEMON);
++#endif
  err_tunnel:
  	log_info("Closed connection to gateway.\n");
+ 	tunnel.state = STATE_DOWN;
++	ssl_disconnect(&tunnel);
+ 
+ 	if (ssl_connect(&tunnel)) {
+ 		log_info("Could not log out.\n");
+diff --git a/src/tunnel.h b/src/tunnel.h
+index e64af81..f7e28c0 100644
+--- a/src/tunnel.h
++++ b/src/tunnel.h
+@@ -66,6 +66,11 @@ struct tunnel {
+ 	pid_t	pppd_pid;
+ 	pid_t	pppd_pty;
+ 	char	ppp_iface[ROUTE_IFACE_LEN];
++#ifdef __APPLE__
++	int	utun_fd;
++	void	*ppp_ctx;
++#endif
++	int	ever_up;
+ 
+ 	int	ssl_socket;
+ 	SSL_CTX	*ssl_context;
+diff --git a/src/utun_macos.c b/src/utun_macos.c
+new file mode 100644
+index 0000000..b0f67b4
+--- /dev/null
++++ b/src/utun_macos.c
+@@ -0,0 +1,210 @@
++/*
++ *  macOS native utun interface backend for openfortivpn.
++ *  Replaces legacy /usr/sbin/pppd + PTY + HDLC framing on Darwin.
++ */
++
++#ifdef __APPLE__
++
++#include "utun_macos.h"
++#include "log.h"
++
++#include <arpa/inet.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <net/if.h>
++#include <net/if_utun.h>
++#include <netinet/in.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <sys/kern_control.h>
++#include <sys/socket.h>
++#include <sys/sockio.h>
++#include <sys/sys_domain.h>
++#include <unistd.h>
++
++#define YUYAN_UTUN_SOCKBUF_BYTES (256 * 1024)
++#define YUYAN_UTUN_MAX_PENDING   256
++#define YUYAN_UTUN_MIN_MTU       1280
++#define YUYAN_UTUN_MAX_MTU       1400
++#define YUYAN_UTUN_DEFAULT_MTU   1354
++
++int utun_macos_create(char *ifname, size_t ifname_len)
++{
++	struct ctl_info ctl;
++	struct sockaddr_ctl sc;
++	socklen_t name_len;
++	int fd;
++	int flags;
++	int buf_sz = YUYAN_UTUN_SOCKBUF_BYTES;
++	int max_pending = YUYAN_UTUN_MAX_PENDING;
++
++	if (!ifname || ifname_len < IFNAMSIZ)
++		return -1;
++
++	fd = socket(PF_SYSTEM, SOCK_DGRAM, SYSPROTO_CONTROL);
++	if (fd < 0) {
++		log_error("utun socket(PF_SYSTEM) failed: %s\n", strerror(errno));
++		return -1;
++	}
++
++	memset(&ctl, 0, sizeof(ctl));
++	strlcpy(ctl.ctl_name, UTUN_CONTROL_NAME, sizeof(ctl.ctl_name));
++	if (ioctl(fd, CTLIOCGINFO, &ctl) < 0) {
++		log_error("utun ioctl(CTLIOCGINFO) failed: %s\n", strerror(errno));
++		close(fd);
++		return -1;
++	}
++
++	memset(&sc, 0, sizeof(sc));
++	sc.sc_len = sizeof(sc);
++	sc.sc_family = AF_SYSTEM;
++	sc.ss_sysaddr = AF_SYS_CONTROL;
++	sc.sc_id = ctl.ctl_id;
++	sc.sc_unit = 0; /* Let kernel pick next free utunN */
++
++	if (connect(fd, (struct sockaddr *)&sc, sizeof(sc)) < 0) {
++		log_error("utun connect failed: %s\n", strerror(errno));
++		close(fd);
++		return -1;
++	}
++
++	memset(ifname, 0, ifname_len);
++	name_len = (socklen_t)ifname_len;
++	if (getsockopt(fd, SYSPROTO_CONTROL, UTUN_OPT_IFNAME,
++	               ifname, &name_len) < 0) {
++		log_error("utun getsockopt(UTUN_OPT_IFNAME) failed: %s\n",
++		          strerror(errno));
++		close(fd);
++		return -1;
++	}
++
++	if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz)) < 0)
++		log_debug("utun SO_RCVBUF=%d skipped: %s\n", buf_sz, strerror(errno));
++	if (setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz)) < 0)
++		log_debug("utun SO_SNDBUF=%d skipped: %s\n", buf_sz, strerror(errno));
++#ifdef UTUN_OPT_MAX_PENDING_PACKETS
++	if (setsockopt(fd, SYSPROTO_CONTROL, UTUN_OPT_MAX_PENDING_PACKETS,
++	               &max_pending, sizeof(max_pending)) < 0)
++		log_debug("utun UTUN_OPT_MAX_PENDING_PACKETS=%d skipped: %s\n",
++		          max_pending, strerror(errno));
++#endif
++
++	flags = fcntl(fd, F_GETFL, 0);
++	if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
++		log_error("utun fcntl(O_NONBLOCK) failed: %s\n", strerror(errno));
++		close(fd);
++		return -1;
++	}
++	(void)fcntl(fd, F_SETFD, FD_CLOEXEC);
++
++	log_info("Created macOS native utun interface: %s\n", ifname);
++	return fd;
++}
++
++int utun_macos_configure(const char *ifname, uint32_t local_ip,
++                         uint32_t peer_ip, uint16_t mtu,
++                         uint32_t *effective_peer_ip,
++                         uint16_t *effective_mtu)
++{
++	struct ifaliasreq ifra;
++	struct ifreq ifr;
++	struct sockaddr_in addr;
++	struct sockaddr_in dst;
++	struct sockaddr_in mask;
++	uint32_t resolved_peer;
++	uint16_t resolved_mtu;
++	int sock;
++
++	if (!ifname || ifname[0] == '\0' || local_ip == 0) {
++		log_error("utun_macos_configure: invalid interface or local IP.\n");
++		return -1;
++	}
++
++	resolved_peer = peer_ip;
++	if (resolved_peer == 0 || resolved_peer == local_ip)
++		resolved_peer = inet_addr("169.254.2.1");
++
++	resolved_mtu = mtu;
++	if (resolved_mtu == 0)
++		resolved_mtu = YUYAN_UTUN_DEFAULT_MTU;
++	if (resolved_mtu < YUYAN_UTUN_MIN_MTU)
++		resolved_mtu = YUYAN_UTUN_MIN_MTU;
++	if (resolved_mtu > YUYAN_UTUN_MAX_MTU)
++		resolved_mtu = YUYAN_UTUN_MAX_MTU;
++
++	sock = socket(AF_INET, SOCK_DGRAM, 0);
++	if (sock < 0) {
++		log_error("utun config socket failed: %s\n", strerror(errno));
++		return -1;
++	}
++
++	memset(&ifra, 0, sizeof(ifra));
++	strlcpy(ifra.ifra_name, ifname, sizeof(ifra.ifra_name));
++
++	memset(&addr, 0, sizeof(addr));
++	addr.sin_len = sizeof(addr);
++	addr.sin_family = AF_INET;
++	addr.sin_addr.s_addr = local_ip;
++	memcpy(&ifra.ifra_addr, &addr, sizeof(addr));
++
++	memset(&dst, 0, sizeof(dst));
++	dst.sin_len = sizeof(dst);
++	dst.sin_family = AF_INET;
++	dst.sin_addr.s_addr = resolved_peer;
++	memcpy(&ifra.ifra_broadaddr, &dst, sizeof(dst));
++
++	memset(&mask, 0, sizeof(mask));
++	mask.sin_len = sizeof(mask);
++	mask.sin_family = AF_INET;
++	mask.sin_addr.s_addr = htonl(0xFFFFFFFFu);
++	memcpy(&ifra.ifra_mask, &mask, sizeof(mask));
++
++	if (ioctl(sock, SIOCAIFADDR, &ifra) < 0) {
++		log_error("utun ioctl(SIOCAIFADDR) on %s failed: %s\n",
++		          ifname, strerror(errno));
++		close(sock);
++		return -1;
++	}
++
++	memset(&ifr, 0, sizeof(ifr));
++	strlcpy(ifr.ifr_name, ifname, sizeof(ifr.ifr_name));
++	ifr.ifr_mtu = (int)resolved_mtu;
++	if (ioctl(sock, SIOCSIFMTU, &ifr) < 0) {
++		log_warn("utun ioctl(SIOCSIFMTU=%u) on %s failed: %s\n",
++		         resolved_mtu, ifname, strerror(errno));
++	}
++
++	memset(&ifr, 0, sizeof(ifr));
++	strlcpy(ifr.ifr_name, ifname, sizeof(ifr.ifr_name));
++	if (ioctl(sock, SIOCGIFFLAGS, &ifr) < 0) {
++		log_error("utun ioctl(SIOCGIFFLAGS) on %s failed: %s\n",
++		          ifname, strerror(errno));
++		close(sock);
++		return -1;
++	}
++	ifr.ifr_flags |= (IFF_UP | IFF_RUNNING);
++	if (ioctl(sock, SIOCSIFFLAGS, &ifr) < 0) {
++		log_error("utun ioctl(SIOCSIFFLAGS) on %s failed: %s\n",
++		          ifname, strerror(errno));
++		close(sock);
++		return -1;
++	}
++
++	close(sock);
++
++	if (effective_peer_ip)
++		*effective_peer_ip = resolved_peer;
++	if (effective_mtu)
++		*effective_mtu = resolved_mtu;
++	return 0;
++}
++
++void utun_macos_destroy(int fd)
++{
++	if (fd >= 0)
++		close(fd);
++}
++
++#else
++typedef int openfortivpn_utun_macos_placeholder_t;
++#endif /* __APPLE__ */
+diff --git a/src/utun_macos.h b/src/utun_macos.h
+new file mode 100644
+index 0000000..f70add3
+--- /dev/null
++++ b/src/utun_macos.h
+@@ -0,0 +1,28 @@
++/*
++ *  macOS native utun interface backend for openfortivpn.
++ *  Replaces legacy /usr/sbin/pppd + PTY + HDLC framing on Darwin.
++ */
++
++#ifndef OPENFORTIVPN_UTUN_MACOS_H
++#define OPENFORTIVPN_UTUN_MACOS_H
++
++#ifdef __APPLE__
++
++#include <stddef.h>
++#include <stdint.h>
++
++/** Create a kernel-assigned macOS utunN device, tuned for high throughput. */
++int utun_macos_create(char *ifname, size_t ifname_len);
++
++/** Assign IPv4 point-to-point addresses, MTU, and bring utunN UP. */
++int utun_macos_configure(const char *ifname, uint32_t local_ip,
++                         uint32_t peer_ip, uint16_t mtu,
++                         uint32_t *effective_peer_ip,
++                         uint16_t *effective_mtu);
++
++/** Destroy the utun device by closing its kernel control socket. */
++void utun_macos_destroy(int fd);
++
++#endif /* __APPLE__ */
++
++#endif /* OPENFORTIVPN_UTUN_MACOS_H */
+diff --git a/tests/test_ppp_macos.c b/tests/test_ppp_macos.c
+new file mode 100644
+index 0000000..9665f6a
+--- /dev/null
++++ b/tests/test_ppp_macos.c
+@@ -0,0 +1,161 @@
++/*
++ * Unit tests for userspace PPP state machine used by macOS native utun backend.
++ */
++
++#include "../src/ppp.h"
++
++#include <arpa/inet.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++static int failed = 0;
++
++#define ASSERT_TRUE(cond, msg) \
++	do { \
++		if (!(cond)) { \
++			fprintf(stderr, "FAIL: %s (line %d)\n", (msg), __LINE__); \
++			failed++; \
++			return; \
++		} \
++	} while (0)
++
++static void test_lcp_and_ipcp_full_negotiation(void)
++{
++	struct ppp_context ctx;
++	uint8_t *out = NULL, *resp = NULL, *ip = NULL;
++	size_t out_len = 0, resp_len = 0, ip_len = 0;
++	int ret;
++
++	ppp_init(&ctx);
++	ASSERT_TRUE(ctx.mru == 1354, "default MRU should be 1354");
++	ASSERT_TRUE(ppp_start_negotiation(&ctx, &out, &out_len) == 0,
++	            "ppp_start_negotiation succeeds");
++	ASSERT_TRUE(out_len >= 6 && out[0] == 0xc0 && out[1] == 0x21 && out[2] == PPP_CODE_CONF_REQ,
++	            "initial packet should be LCP Config-Request");
++	free(out);
++
++	/* Peer accepts our LCP Config-Request -> we should emit IPCP Config-Request */
++	{
++		uint8_t lcp_ack[] = { 0xc0, 0x21, PPP_CODE_CONF_ACK, 1, 0, 4 };
++		ret = ppp_process_incoming(&ctx, lcp_ack, sizeof(lcp_ack),
++		                           &resp, &resp_len, &ip, &ip_len);
++		ASSERT_TRUE(ret == PPP_RET_OK, "LCP Ack should return OK");
++		ASSERT_TRUE(ctx.state == PPP_STATE_IPCP_SENT, "state should move to IPCP_SENT");
++		ASSERT_TRUE(resp != NULL && resp[0] == 0x80 && resp[1] == 0x21 &&
++		            resp[2] == PPP_CODE_CONF_REQ, "should emit IPCP Config-Request");
++		free(resp);
++	}
++
++	/* Peer rejects secondary DNS, then NAKs local IP -> must NOT re-request rejected secondary DNS */
++	{
++		uint8_t ipcp_rej[] = {
++			0x80, 0x21, PPP_CODE_CONF_REJ, 1, 0, 10,
++			IPCP_OPT_DNS_SEC, 6, 0, 0, 0, 0
++		};
++		ret = ppp_process_incoming(&ctx, ipcp_rej, sizeof(ipcp_rej),
++		                           &resp, &resp_len, &ip, &ip_len);
++		ASSERT_TRUE(ret == PPP_RET_OK, "IPCP Rej should return OK");
++		ASSERT_TRUE(ctx.dns_sec_rejected == 1, "dns_sec_rejected remembered");
++		free(resp);
++	}
++	{
++		uint8_t ipcp_nak[] = {
++			0x80, 0x21, PPP_CODE_CONF_NAK, 2, 0, 10,
++			IPCP_OPT_IP_ADDR, 6, 172, 20, 0, 9
++		};
++		ret = ppp_process_incoming(&ctx, ipcp_nak, sizeof(ipcp_nak),
++		                           &resp, &resp_len, &ip, &ip_len);
++		ASSERT_TRUE(ret == PPP_RET_OK, "IPCP Nak should return OK");
++		ASSERT_TRUE(ctx.local_ip == inet_addr("172.20.0.9"), "local_ip assigned");
++		/* Only IP_ADDR + DNS_PRI (6 + 6 = 12 bytes opts, total = 18 bytes) */
++		ASSERT_TRUE(resp_len == 18, "rejected DNS_SEC must stay excluded on NAK retry");
++		free(resp);
++	}
++
++	/* Peer sends its IPCP Config-Request with peer IP */
++	{
++		uint8_t peer_req[] = {
++			0x80, 0x21, PPP_CODE_CONF_REQ, 7, 0, 10,
++			IPCP_OPT_IP_ADDR, 6, 10, 0, 0, 1
++		};
++		ret = ppp_process_incoming(&ctx, peer_req, sizeof(peer_req),
++		                           &resp, &resp_len, &ip, &ip_len);
++		ASSERT_TRUE(ret == PPP_RET_OK, "peer IPCP req returns OK");
++		ASSERT_TRUE(ctx.peer_ip == inet_addr("10.0.0.1"), "peer_ip extracted");
++		ASSERT_TRUE(resp != NULL && resp[2] == PPP_CODE_CONF_ACK, "reply IPCP Ack");
++		free(resp);
++	}
++
++	/* Peer ACKs our IPCP Config-Request -> negotiation complete! */
++	{
++		uint8_t ipcp_ack[] = {
++			0x80, 0x21, PPP_CODE_CONF_ACK, 3, 0, 10,
++			IPCP_OPT_IP_ADDR, 6, 172, 20, 0, 9
++		};
++		ret = ppp_process_incoming(&ctx, ipcp_ack, sizeof(ipcp_ack),
++		                           &resp, &resp_len, &ip, &ip_len);
++		ASSERT_TRUE(ret == PPP_RET_NEGOTIATE, "IPCP Ack completes negotiation");
++		ASSERT_TRUE(ctx.negotiation_complete == 1, "negotiation_complete flag set");
++	}
++}
++
++static void test_lcp_echo_and_term(void)
++{
++	struct ppp_context ctx;
++	uint8_t *req = NULL, *resp = NULL, *ip = NULL;
++	size_t req_len = 0, resp_len = 0, ip_len = 0;
++	int ret;
++
++	ppp_init(&ctx);
++	ASSERT_TRUE(ppp_build_echo_request(0x2a, 0x11223344u, &req, &req_len) == 0,
++	            "build echo request");
++	ASSERT_TRUE(req_len == 10 && req[0] == 0xc0 && req[1] == 0x21 &&
++	            req[2] == PPP_CODE_ECHO_REQ && req[3] == 0x2a,
++	            "echo request header valid");
++	free(req);
++
++	/* Echo reply should return PPP_RET_ECHO_REPLY and increment counter */
++	{
++		uint8_t echo_rep[] = { 0xc0, 0x21, PPP_CODE_ECHO_REP, 0x2a, 0, 8, 1, 2, 3, 4 };
++		ret = ppp_process_incoming(&ctx, echo_rep, sizeof(echo_rep),
++		                           &resp, &resp_len, &ip, &ip_len);
++		ASSERT_TRUE(ret == PPP_RET_ECHO_REPLY, "echo reply code returned");
++		ASSERT_TRUE(ctx.echo_replies == 1, "echo_replies incremented");
++	}
++
++	/* Terminate request builder */
++	ASSERT_TRUE(ppp_build_term_request(5, &req, &req_len) == 0, "build term req");
++	ASSERT_TRUE(req_len == 6 && req[2] == PPP_CODE_TERM_REQ && req[3] == 5,
++	            "term req format valid");
++	free(req);
++
++	/* IPv4 data packet round-trip */
++	{
++		uint8_t sample_ip[] = { 0x45, 0x00, 0x00, 0x14, 1, 2, 3, 4 };
++		uint8_t *ppp_pkt = NULL;
++		size_t ppp_len = 0;
++
++		ASSERT_TRUE(ppp_encapsulate_ip(sample_ip, sizeof(sample_ip),
++		                               &ppp_pkt, &ppp_len) == 0, "encapsulate IP");
++		ret = ppp_process_incoming(&ctx, ppp_pkt, ppp_len,
++		                           &resp, &resp_len, &ip, &ip_len);
++		ASSERT_TRUE(ret == PPP_RET_IP_PACKET, "extract IP packet");
++		ASSERT_TRUE(ip_len == sizeof(sample_ip) &&
++		            memcmp(ip, sample_ip, ip_len) == 0, "IP payload exact match");
++		free(ip);
++		free(ppp_pkt);
++	}
++}
++
++int main(void)
++{
++	test_lcp_and_ipcp_full_negotiation();
++	test_lcp_echo_and_term();
++	if (failed > 0) {
++		fprintf(stderr, "%d test(s) failed.\n", failed);
++		return 1;
++	}
++	printf("All macOS userspace PPP tests passed.\n");
++	return 0;
++}

@@ -8,6 +8,8 @@ use tokio::sync::Mutex;
 
 pub mod atrust;
 pub mod fortinet;
+#[cfg(target_os = "macos")]
+mod macos_events;
 mod network_guard;
 pub mod shutdown;
 #[cfg(target_os = "windows")]
@@ -305,6 +307,17 @@ pub fn emit_vpn_log(app_handle: &AppHandle, vpn_type: VpnType, text: impl Into<S
             "interface",
             "tunnel is up",
             "terminated",
+            "pppd:",
+            "utun",
+            "yuyan_utun",
+            "keepalive",
+            "unrecognized",
+            "options file",
+            "cannot be overridden",
+            "tls transport ended",
+            "reconnect",
+            "休眠唤醒",
+            "第三方",
         ]
         .iter()
         .any(|keyword| lower_text.contains(keyword)))
