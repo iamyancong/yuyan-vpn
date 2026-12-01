@@ -428,6 +428,7 @@ jobs:
           VITE_CONTACT_ROLE: ${{ secrets.VITE_CONTACT_ROLE }}
           VITE_CONTACT_EMAIL: ${{ secrets.VITE_CONTACT_EMAIL }}
           VITE_CONTACT_CARD_URL: ${{ secrets.VITE_CONTACT_CARD_URL }}
+          VITE_UPDATER_MIRROR_URLS: ${{ secrets.VITE_UPDATER_MIRROR_URLS }}
 
       - name: Verify macOS Bundle Architecture
         if: runner.os == 'macOS'
@@ -559,6 +560,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
 
       - name: Download macOS ARM Artifact
         uses: actions/download-artifact@v8
@@ -590,12 +593,14 @@ jobs:
           "${{ needs.prep-version.outputs.tag }}"
           "${{ github.repository }}"
           ./dist-release
+          --notes-out ./release-notes.md
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.prep-version.outputs.tag }}
           name: yuyan-vpn ${{ needs.prep-version.outputs.tag }}
+          body_path: ./release-notes.md
           token: ${{ secrets.GITHUB_TOKEN }}
           draft: false
           prerelease: ${{ needs.prep-version.outputs.prerelease == 'true' }}

@@ -73,11 +73,23 @@ export const STATUS_CONFIG_MAP: Record<UpdateStatus, CapsuleConfig> = {
   },
 };
 
-/** 自动更新检测轮询间隔（毫秒） */
+/** 自动更新检测兜底轮询间隔（6 小时） */
 export const AUTO_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
 
-/** 首次启动延迟检测（毫秒） */
+/** 首次启动延迟检测（2 秒） */
 export const INITIAL_CHECK_DELAY_MS = 2000;
+
+/** 窗口聚焦或由后台切回前台时的更新检测节流冷却期（30 分钟） */
+export const WAKE_CHECK_COOLDOWN_MS = 30 * 60 * 1000;
+
+/** 断网恢复（online）后的最短检查冷却期（60 秒） */
+export const ONLINE_RECOVERY_CHECK_COOLDOWN_MS = 60 * 1000;
+
+/** 已验签安装包在此时间窗口内点击安装可跳过远程复核（30 分钟） */
+export const INSTALL_REVALIDATION_FRESH_MS = 30 * 60 * 1000;
+
+/** 超过新鲜窗口时点击安装的短超时软复核上限（3.5 秒） */
+export const INSTALL_SOFT_REVALIDATION_TIMEOUT_MS = 3500;
 
 /** 静默下载失败后的阶梯重试间隔（毫秒） */
 export const SILENT_DOWNLOAD_RETRY_DELAYS_MS = [
@@ -86,8 +98,11 @@ export const SILENT_DOWNLOAD_RETRY_DELAYS_MS = [
   15 * 60 * 1000,
 ] as const;
 
-/** 安装前复核更新清单失败后的短阶梯重试间隔（毫秒） */
-export const INSTALL_REVALIDATION_RETRY_DELAYS_MS = [
-  500,
-  1500,
-] as const;
+/** 将字节速率格式化为简洁的可读字符串。 */
+export const formatTransferSpeed = (bytesPerSecond: number): string => {
+  if (!Number.isFinite(bytesPerSecond) || bytesPerSecond <= 0) return '';
+  if (bytesPerSecond >= 1024 * 1024) {
+    return `${(bytesPerSecond / (1024 * 1024)).toFixed(1)} MB/s`;
+  }
+  return `${Math.max(1, Math.round(bytesPerSecond / 1024))} KB/s`;
+};

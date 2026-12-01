@@ -13,7 +13,10 @@ const VPN_BUILD_KEYS: [&str; 7] = [
     "VITE_DEFAULT_ATRUST_USERNAME",
 ];
 
-/** 解析本地 `.env.local`，仅提取允许进入安装包的 VPN 构建参数。 */
+/** 可选的客户端构建参数（缺失时走代码内置默认值）。 */
+const OPTIONAL_BUILD_KEYS: [&str; 1] = ["VITE_UPDATER_MIRROR_URLS"];
+
+/** 解析本地 `.env.local`，仅提取允许进入安装包的构建参数。 */
 fn read_local_vpn_env(path: &Path) -> HashMap<String, String> {
     let Ok(content) = std::fs::read_to_string(path) else {
         return HashMap::new();
@@ -28,7 +31,7 @@ fn read_local_vpn_env(path: &Path) -> HashMap<String, String> {
             }
             let (key, raw_value) = line.split_once('=')?;
             let key = key.trim().trim_start_matches("export ");
-            if !VPN_BUILD_KEYS.contains(&key) {
+            if !VPN_BUILD_KEYS.contains(&key) && !OPTIONAL_BUILD_KEYS.contains(&key) {
                 return None;
             }
 
@@ -47,7 +50,7 @@ fn read_local_vpn_env(path: &Path) -> HashMap<String, String> {
 }
 
 /**
- * 将 CI 环境变量或本机 `.env.local` 中的 VPN 参数传给 Rust 编译器。
+ * 将 CI 环境变量或本机 `.env.local` 中的构建参数传给 Rust 编译器。
  *
  * CI 环境变量优先；真实值不会写入公开源码，缺失时由运行时占位配置门禁阻止误连接。
  */
@@ -56,12 +59,12 @@ fn expose_vpn_build_configuration(manifest_dir: &Path) {
     println!("cargo:rerun-if-changed={}", local_env_path.display());
     let local_values = read_local_vpn_env(&local_env_path);
 
-    for key in VPN_BUILD_KEYS {
+    for key in VPN_BUILD_KEYS.iter().chain(OPTIONAL_BUILD_KEYS.iter()) {
         println!("cargo:rerun-if-env-changed={key}");
         let value = std::env::var(key)
             .ok()
             .filter(|value| !value.trim().is_empty())
-            .or_else(|| local_values.get(key).cloned());
+            .or_else(|| local_values.get(*key).cloned());
         if let Some(value) =
             value.filter(|value| !value.chars().any(|char| matches!(char, '\r' | '\n')))
         {

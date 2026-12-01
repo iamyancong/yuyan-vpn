@@ -74,7 +74,7 @@
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDFCMjE1OTU0MzYwODBBRUUKUldUdUNnZzJWRmtoRzREU2oyVWNwTUxyTDBCOFhJaGFuaTNyeEFFczZONG1kTEVHTGN5dU9BUEcK",
       "endpoints": [
-        "https://github.com/ycwang-dev/yuyan-vpn/releases/latest/download/latest.json"
+        "https://github.com/iamyancong/yuyan-vpn/releases/latest/download/latest.json"
       ],
       "windows": {
         "installMode": "passive"
