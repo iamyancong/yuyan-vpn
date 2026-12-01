@@ -83,6 +83,9 @@ jobs:
           (( VITE_DEFAULT_FORTINET_PORT >= 1 && VITE_DEFAULT_FORTINET_PORT <= 65535 )) || exit 1
           (( VITE_DEFAULT_ATRUST_PORT >= 1 && VITE_DEFAULT_ATRUST_PORT <= 65535 )) || exit 1
 
+      - name: Test version bump calculator
+        run: node --test scripts/bump-version.test.js
+
       - name: Calculate Version
         id: calc
         run: node scripts/bump-version.js
