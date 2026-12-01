@@ -1,6 +1,8 @@
 #[cfg(target_os = "macos")]
 use super::macos_events::{spawn_network_event_watcher, SystemNetworkEvent};
 #[cfg(target_os = "macos")]
+use super::macos_process;
+#[cfg(target_os = "macos")]
 use super::network_guard::pin_mihomo_interface;
 use super::network_guard::{
     extract_proxy_tun_interface, follow_mihomo_interface, restore_mihomo_interface,
@@ -204,30 +206,32 @@ async fn run_sudo_command(
         .map_err(|error| format!("等待 {program} 执行失败: {error}"))
 }
 
-/** 优先按本次受管 sidecar 的独立进程组结束 sudo、VPN 引擎及其子进程。 */
+/** 优先沿进程树优雅终止并兜底强杀本次受管 sidecar（兼容 macOS `sudo use_pty` 独立会话）。 */
 async fn terminate_managed_process_group(sudo_password: &str, process_id: u32) {
-    let process_group = format!("-{process_id}");
-    let _ = run_sudo_command(sudo_password, "kill", &["-TERM", &process_group]).await;
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-    let _ = run_sudo_command(sudo_password, "kill", &["-KILL", &process_group]).await;
-}
-
-/** 仅向本次受管进程组内的 openfortivpn 发送 SIGUSR1，触发毫秒级快速重连而不终止 sudo。 */
-#[cfg(target_os = "macos")]
-async fn request_fast_reconnect(sudo_password: &str, process_id: Option<u32>) {
-    if let Some(pid) = process_id {
-        let pgrp = pid.to_string();
-        let output = run_sudo_command(
+    #[cfg(target_os = "macos")]
+    {
+        macos_process::terminate_managed_sidecar(
             sudo_password,
-            "pkill",
-            &["-USR1", "-g", &pgrp, "-x", "openfortivpn"],
+            Some(process_id),
+            "openfortivpn",
+            false,
         )
         .await;
-        if output.is_ok_and(|res| res.status.success()) {
-            return;
-        }
     }
-    let _ = run_sudo_command(sudo_password, "pkill", &["-USR1", "-x", "openfortivpn"]).await;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let process_group = format!("-{process_id}");
+        let _ = run_sudo_command(sudo_password, "kill", &["-TERM", &process_group]).await;
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let _ = run_sudo_command(sudo_password, "kill", &["-KILL", &process_group]).await;
+    }
+}
+
+/** 仅向本次受管进程树内的当前 App `openfortivpn` 发送 `SIGUSR1`，触发毫秒级快速重连。 */
+#[cfg(target_os = "macos")]
+async fn request_fast_reconnect(sudo_password: &str, process_id: Option<u32>) {
+    let _ =
+        macos_process::signal_app_sidecar(sudo_password, process_id, "openfortivpn", "-USR1").await;
 }
 
 /** 使用 sudo 执行需要额外标准输入的系统命令。 */
@@ -1023,11 +1027,7 @@ async fn cleanup_fortinet_error_resources(
 
     emit_vpn_log(app_handle, VpnType::Fortinet, error.clone());
     emit_status(app_handle, VpnStatus::Error, error, None);
-    if let Some(process_id) = process_id {
-        terminate_managed_process_group(sudo_password, process_id).await;
-    } else {
-        let _ = run_sudo_command(sudo_password, "killall", &["openfortivpn"]).await;
-    }
+    macos_process::terminate_managed_sidecar(sudo_password, process_id, "openfortivpn", true).await;
     if let Some(gateway_target) = gateway_target {
         remove_gateway_route(sudo_password, &gateway_target).await;
     }
@@ -1462,9 +1462,8 @@ pub async fn connect_fortinet(
             inner.fortinet_gateway_host = None;
             sudo_password
         };
-        // 清理由旧版本或异常退出遗留的无限重连进程，避免与本次 PPP 会话争用。
-        let _ = run_sudo_command(&sudo_password, "killall", &["openfortivpn"]).await;
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // 清理当前 App 旧版本或异常退出遗留的引擎进程，避免与本次会话争用，且不误伤外部/调试实例。
+        macos_process::terminate_app_sidecar(&sudo_password, "openfortivpn").await;
         if let Err(error) = state.inner().ensure_connections_allowed() {
             mark_start_error(&state).await;
             return Err(error);
@@ -1867,10 +1866,11 @@ pub async fn disconnect_fortinet_managed(
             )
         };
 
+        let child_pid = child.as_ref().and_then(|child| child.id());
+        // 统一沿进程树优雅终止并兜底强杀受管引擎与当前 App 残留进程，避免 sudo use_pty 遗留孤儿。
+        macos_process::terminate_managed_sidecar(&sudo_password, child_pid, "openfortivpn", true)
+            .await;
         if let Some(mut child) = child {
-            if let Some(process_id) = child.id() {
-                terminate_managed_process_group(&sudo_password, process_id).await;
-            }
             let _ = child.kill().await;
         }
         if let Some(watcher) = watcher {
@@ -1883,8 +1883,6 @@ pub async fn disconnect_fortinet_managed(
             let _ = tokio::fs::remove_file(config_path).await;
         }
 
-        // 兜底回收自动重试窗口内可能尚未登记到 manager 的引擎进程。
-        let _ = run_sudo_command(&sudo_password, "killall", &["openfortivpn"]).await;
         if let Some(gateway_host) = gateway_host {
             remove_gateway_route(&sudo_password, &gateway_host).await;
         }

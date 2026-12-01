@@ -10,6 +10,8 @@ pub mod atrust;
 pub mod fortinet;
 #[cfg(target_os = "macos")]
 mod macos_events;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos_process;
 mod network_guard;
 pub mod shutdown;
 #[cfg(target_os = "windows")]

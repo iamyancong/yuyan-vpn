@@ -1,4 +1,6 @@
 #[cfg(target_os = "macos")]
+use super::macos_process;
+#[cfg(target_os = "macos")]
 use super::resolve_macos_sidecar;
 use super::{
     atrust_client_data_path, emit_atrust_auth_feedback, emit_vpn_log, extract_atrust_server_error,
@@ -225,54 +227,22 @@ async fn mark_start_error(manager: &VpnManager) {
     inner.atrust_stack_ready = false;
 }
 
-/** 清理由旧版本或异常退出遗留的 zju-connect 进程。 */
+/** 清理当前 App 旧版本或异常退出遗留的 zju-connect 进程（优雅停止 + 强杀兜底）。 */
+#[cfg(target_os = "macos")]
 async fn terminate_stale_client(sudo_password: &str) {
-    let child = tokio::process::Command::new("sudo")
-        .arg("-S")
-        .arg("-p")
-        .arg("")
-        .arg("killall")
-        .arg("zju-connect")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
-    if let Ok(mut child) = child {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin
-                .write_all(format!("{sudo_password}\n").as_bytes())
-                .await;
-        }
-        let _ = child.wait().await;
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    }
+    macos_process::terminate_app_sidecar(sudo_password, "zju-connect").await;
 }
 
-/** 按本次受管 zju-connect 的独立进程组结束 sudo 包装器和 root 子进程。 */
+/** 沿进程树优雅终止并兜底强杀本次受管 zju-connect 及其 sudo 包装进程。 */
+#[cfg(target_os = "macos")]
 async fn terminate_managed_client(sudo_password: &str, process_id: u32) {
-    let process_group = format!("-{process_id}");
-    for signal in ["-TERM", "-KILL"] {
-        let child = tokio::process::Command::new("sudo")
-            .arg("-S")
-            .arg("-p")
-            .arg("")
-            .arg("kill")
-            .arg(signal)
-            .arg(&process_group)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        if let Ok(mut child) = child {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin
-                    .write_all(format!("{sudo_password}\n").as_bytes())
-                    .await;
-            }
-            let _ = child.wait().await;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-    }
+    macos_process::terminate_managed_sidecar(
+        sudo_password,
+        Some(process_id),
+        "zju-connect",
+        false,
+    )
+    .await;
 }
 
 /** 验证指定目标是否确实由 aTrust 创建的虚拟接口承载。 */
@@ -829,8 +799,14 @@ client_data_file = "{}"
         let mut stdin = match child.stdin.take() {
             Some(stdin) => stdin,
             None => {
+                macos_process::terminate_managed_sidecar(
+                    &sudo_pass,
+                    child.id(),
+                    "zju-connect",
+                    true,
+                )
+                .await;
                 let _ = child.kill().await;
-                terminate_stale_client(&sudo_pass).await;
                 let _ = tokio::fs::remove_file(&pipe_path).await;
                 state.inner.lock().await.atrust_fifo_path = None;
                 mark_start_error(&state).await;
@@ -838,8 +814,9 @@ client_data_file = "{}"
             }
         };
         if let Err(error) = stdin.write_all(format!("{sudo_pass}\n").as_bytes()).await {
+            macos_process::terminate_managed_sidecar(&sudo_pass, child.id(), "zju-connect", true)
+                .await;
             let _ = child.kill().await;
-            terminate_stale_client(&sudo_pass).await;
             let _ = tokio::fs::remove_file(&pipe_path).await;
             state.inner.lock().await.atrust_fifo_path = None;
             mark_start_error(&state).await;
@@ -849,8 +826,14 @@ client_data_file = "{}"
         let (stdout, stderr) = match (child.stdout.take(), child.stderr.take()) {
             (Some(stdout), Some(stderr)) => (stdout, stderr),
             _ => {
+                macos_process::terminate_managed_sidecar(
+                    &sudo_pass,
+                    child.id(),
+                    "zju-connect",
+                    true,
+                )
+                .await;
                 let _ = child.kill().await;
-                terminate_stale_client(&sudo_pass).await;
                 let _ = tokio::fs::remove_file(&pipe_path).await;
                 state.inner.lock().await.atrust_fifo_path = None;
                 mark_start_error(&state).await;
@@ -1040,12 +1023,11 @@ pub async fn disconnect_atrust_managed(
             )
         };
 
-        // 不持有全局状态锁执行进程操作，保证状态查询和其他 VPN 仍可响应。
-        let has_managed_child = child.is_some();
+        // 不持有全局状态锁执行进程操作，保证状态查询和其他 VPN 仍可响应；
+        // 无论是否持有 child 句柄，都同时清理进程树与同 App 残留引擎，避免 sudo use_pty 遗留孤儿。
+        let child_pid = child.as_ref().and_then(|child| child.id());
+        macos_process::terminate_managed_sidecar(&sudo_pass, child_pid, "zju-connect", true).await;
         if let Some(mut child) = child {
-            if let Some(process_id) = child.id() {
-                terminate_managed_client(&sudo_pass, process_id).await;
-            }
             let _ = child.kill().await;
         }
 
@@ -1057,10 +1039,6 @@ pub async fn disconnect_atrust_managed(
         }
         if let Some(fifo_path) = fifo_path {
             let _ = tokio::fs::remove_file(fifo_path).await;
-        }
-
-        if !has_managed_child {
-            terminate_stale_client(&sudo_pass).await;
         }
 
         {

@@ -5,8 +5,8 @@ use std::time::Duration;
 use tauri::{ipc::Channel, AppHandle, Manager, Resource, ResourceId, Runtime, State, Url, Webview};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
-/** 更新安装前清理 VPN 的最长等待时间。 */
-const UPDATE_PREPARE_TIMEOUT: Duration = Duration::from_secs(20);
+/** 更新安装前清理 VPN 的最长等待时间（为极少数需弹原生管理员授权清理残留进程的场景预留输入窗口）。 */
+const UPDATE_PREPARE_TIMEOUT: Duration = Duration::from_secs(60);
 /** 官方仓库的稳定更新清单直链（最终兜底源）。 */
 const CANONICAL_MANIFEST_URL: &str =
     "https://github.com/iamyancong/yuyan-vpn/releases/latest/download/latest.json";
@@ -364,7 +364,10 @@ pub async fn prepare_app_update_install(
         }
         Err(_) => {
             manager.cancel_shutdown();
-            Err("更新安装前的 VPN 清理超过 20 秒，已取消安装".to_string())
+            Err(format!(
+                "更新安装前的 VPN 清理超过 {} 秒，已取消安装",
+                UPDATE_PREPARE_TIMEOUT.as_secs()
+            ))
         }
     }
 }

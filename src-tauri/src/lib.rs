@@ -348,7 +348,7 @@ pub fn run() {
                 let cleanup_coordinator = safe_exit_coordinator.clone();
                 tauri::async_runtime::spawn(async move {
                     let cleanup_result = tokio::time::timeout(
-                        std::time::Duration::from_secs(20),
+                        std::time::Duration::from_secs(60),
                         vpn::shutdown::shutdown_all_vpns(&cleanup_app, &cleanup_manager),
                     )
                     .await;
@@ -376,7 +376,7 @@ pub fn run() {
                             }
                         }
                         Err(_) => {
-                            let message = "VPN 安全清理超过 20 秒，已阻止 App 退出";
+                            let message = "VPN 安全清理超过 60 秒，已阻止 App 退出";
                             eprintln!("{message}");
                             let _ = cleanup_app.emit(
                                 "app-exit-cleanup-status",

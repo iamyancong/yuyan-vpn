@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+use super::macos_process;
 #[cfg(not(target_os = "windows"))]
 use super::{atrust, fortinet};
 use super::{VpnManager, VpnStatus};
@@ -11,15 +13,10 @@ pub struct ShutdownStatusPayload {
     pub message: String,
 }
 
-/** 判断指定 VPN 引擎进程是否仍存在。 */
+/** 仅检测归属于当前 App 可执行路径的 macOS VPN 引擎进程是否仍存在。 */
 #[cfg(target_os = "macos")]
 async fn process_exists(process_name: &str) -> bool {
-    tokio::process::Command::new("pgrep")
-        .args(["-x", process_name])
-        .status()
-        .await
-        .map(|status| status.success())
-        .unwrap_or(false)
+    macos_process::has_app_sidecar_process(process_name).await
 }
 
 /** 使用 tasklist 复核 Windows 本机是否仍有指定 VPN 引擎。 */
@@ -190,7 +187,42 @@ pub async fn shutdown_all_vpns(app_handle: &AppHandle, manager: &VpnManager) -> 
                 return Err(message);
             }
         } else {
+            #[cfg(target_os = "macos")]
+            let managed_root_pids = {
+                let inner = manager.inner.lock().await;
+                [
+                    inner.fortinet_child.as_ref().and_then(|child| child.id()),
+                    inner.atrust_child.as_ref().and_then(|child| child.id()),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+            };
+
             cleanup_local_resources(manager).await;
+
+            #[cfg(target_os = "macos")]
+            {
+                let (residual_names, residual_pids) =
+                    macos_process::find_app_residual_cleanup_targets(&managed_root_pids).await;
+                if !residual_pids.is_empty() {
+                    if let Err(error) = macos_process::terminate_pids_with_admin_prompt(
+                        &residual_pids,
+                        &residual_names,
+                    )
+                    .await
+                    {
+                        let _ = app_handle.emit(
+                            "app-exit-cleanup-status",
+                            ShutdownStatusPayload {
+                                success: false,
+                                message: error.clone(),
+                            },
+                        );
+                        return Err(error);
+                    }
+                }
+            }
         }
 
         wait_for_sidecars_to_exit().await?;
