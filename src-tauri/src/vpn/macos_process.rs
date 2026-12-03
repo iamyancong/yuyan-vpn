@@ -1743,10 +1743,28 @@ mod tests {
         std::fs::create_dir_all(&target_dir).expect("应能创建目标中文 App 目录");
         std::fs::create_dir_all(&other_dir).expect("应能创建对照 App 目录");
 
+        // 不能复制 `/bin/sleep`：它是 x86_64 + arm64e 的 Apple 平台二进制，复制并 ad-hoc 重签后
+        // 在 Apple Silicon 上会被内核以 "preview arm64e ABI" 为由直接 SIGKILL（macos-15 aarch64 CI 上实测），
+        // 进程立刻变僵尸被过滤，`list_processes` 自然找不到。这里用本机 `cc` 编译一个原生架构的休眠程序。
+        let helper_src = base_dir.join("sleeper.c");
+        let helper_bin = base_dir.join("sleeper");
+        std::fs::write(
+            &helper_src,
+            "#include <unistd.h>\nint main(void) { sleep(30); return 0; }\n",
+        )
+        .expect("应能写入休眠测试程序源码");
+        let compile_status = std::process::Command::new("/usr/bin/cc")
+            .arg(&helper_src)
+            .arg("-o")
+            .arg(&helper_bin)
+            .status()
+            .expect("应能调用 /usr/bin/cc 编译原生休眠测试程序");
+        assert!(compile_status.success(), "编译休眠测试程序失败");
+
         let target_bin = target_dir.join("zju-connect");
         let other_bin = other_dir.join("zju-connect");
-        std::fs::copy("/bin/sleep", &target_bin).expect("应能复制 /bin/sleep 作为目标测试进程");
-        std::fs::copy("/bin/sleep", &other_bin).expect("应能复制 /bin/sleep 作为对照测试进程");
+        std::fs::copy(&helper_bin, &target_bin).expect("应能复制休眠程序作为目标测试进程");
+        std::fs::copy(&helper_bin, &other_bin).expect("应能复制休眠程序作为对照测试进程");
         for bin in [&target_bin, &other_bin] {
             let sign_status = std::process::Command::new("/usr/bin/codesign")
                 .args(["--force", "--sign", "-"])
@@ -1754,16 +1772,14 @@ mod tests {
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status()
-                .expect("Apple Silicon macOS 应能对复制的测试二进制执行 ad-hoc 签名");
+                .expect("macOS 应能对复制的测试二进制执行 ad-hoc 签名");
             assert!(sign_status.success());
         }
 
         let mut target_child = std::process::Command::new(&target_bin)
-            .arg("30")
             .spawn()
             .expect("应能拉起中文路径测试进程");
         let mut other_child = std::process::Command::new(&other_bin)
-            .arg("30")
             .spawn()
             .expect("应能拉起对照路径测试进程");
         let target_pid = target_child.id();
@@ -1771,6 +1787,11 @@ mod tests {
         // 先计算候选路径（包含 `/var -> /private/var` 规范路径），再在结束后删除临时目录。
         let candidates = super::collect_candidate_paths(&target_bin);
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        // 先确认测试进程仍存活，避免被内核（签名/ABI 校验）杀掉时只得到含糊的“找不到进程”。
+        for (name, child) in [("目标", &mut target_child), ("对照", &mut other_child)] {
+            let status = child.try_wait().expect("应能查询测试子进程状态");
+            assert!(status.is_none(), "{name}测试进程已提前退出: {status:?}");
+        }
 
         let entries = super::list_processes()
             .await
