@@ -7,10 +7,11 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::Mutex;
 
 pub mod atrust;
+pub(crate) mod atrust_readiness;
 pub mod fortinet;
 #[cfg(target_os = "macos")]
 mod macos_events;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 pub(crate) mod macos_process;
 mod network_guard;
 pub mod shutdown;
@@ -332,10 +333,15 @@ pub fn emit_vpn_log(app_handle: &AppHandle, vpn_type: VpnType, text: impl Into<S
             "interface name",
             "received ip",
             "use dns server",
-            "aTrust TCP tunnel",
+            "atrust tcp tunnel",
             "quick socks5",
             "shutdown",
             "whitelist",
+            "超时诊断",
+            "残留进程",
+            "清理残留",
+            "进程未能终止",
+            "address already in use",
         ]
         .iter()
         .any(|keyword| lower_text.contains(keyword));
@@ -372,6 +378,7 @@ pub struct VpnManagerInner {
     pub fortinet_gateway_host: Option<String>,
     pub fortinet_mihomo_state: Option<network_guard::MihomoRouteState>,
     pub fortinet_config_path: Option<std::path::PathBuf>,
+    pub fortinet_session_id: u64,
 
     // aTrust 状态与进程句柄
     pub atrust_status: VpnStatus,
@@ -387,6 +394,11 @@ pub struct VpnManagerInner {
     pub atrust_stack_ready: bool,
     pub atrust_fifo_path: Option<std::path::PathBuf>,
     pub atrust_readiness_watcher: Option<tokio::task::JoinHandle<()>>,
+    pub atrust_route_probe: Option<tokio::task::JoinHandle<()>>,
+    pub atrust_pending_routes: Vec<String>,
+    pub atrust_route_probe_active: bool,
+    pub atrust_dns_bind_conflict: bool,
+    pub atrust_session_id: u64,
 
     // Windows UAC helper 会话；不保存或伪造 Windows 登录密码。
     #[cfg(target_os = "windows")]
@@ -406,6 +418,10 @@ pub struct VpnManager {
     pub inner: Arc<Mutex<VpnManagerInner>>,
     shutting_down: Arc<AtomicBool>,
     config_operation_lock: Arc<Mutex<()>>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fortinet_lifecycle_lock: Arc<Mutex<()>>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) atrust_lifecycle_lock: Arc<Mutex<()>>,
     #[cfg(target_os = "windows")]
     windows_helper_start_lock: Arc<Mutex<()>>,
     #[cfg(target_os = "windows")]
@@ -427,6 +443,7 @@ impl VpnManager {
                 fortinet_gateway_host: None,
                 fortinet_mihomo_state: None,
                 fortinet_config_path: None,
+                fortinet_session_id: 0,
                 atrust_status: VpnStatus::Disconnected,
                 atrust_status_message: None,
                 atrust_captcha_submitted: false,
@@ -440,6 +457,11 @@ impl VpnManager {
                 atrust_stack_ready: false,
                 atrust_fifo_path: None,
                 atrust_readiness_watcher: None,
+                atrust_route_probe: None,
+                atrust_pending_routes: Vec::new(),
+                atrust_route_probe_active: false,
+                atrust_dns_bind_conflict: false,
+                atrust_session_id: 0,
                 #[cfg(target_os = "windows")]
                 windows_helper_pipe: None,
                 #[cfg(target_os = "windows")]
@@ -453,6 +475,8 @@ impl VpnManager {
             })),
             shutting_down: Arc::new(AtomicBool::new(false)),
             config_operation_lock: Arc::new(Mutex::new(())),
+            fortinet_lifecycle_lock: Arc::new(Mutex::new(())),
+            atrust_lifecycle_lock: Arc::new(Mutex::new(())),
             #[cfg(target_os = "windows")]
             windows_helper_start_lock: Arc::new(Mutex::new(())),
             #[cfg(target_os = "windows")]
@@ -995,33 +1019,84 @@ pub struct VpnAuthPayload {
 }
 
 #[tauri::command]
-pub async fn submit_vpn_mfa(state: State<'_, VpnManager>, code: String) -> Result<(), String> {
+pub async fn submit_vpn_mfa(
+    app_handle: AppHandle,
+    state: State<'_, VpnManager>,
+    code: String,
+) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
+        let _ = app_handle;
         windows::submit_mfa(state.inner(), code).await
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let _ = (state, code);
+        let _ = (app_handle, state, code);
         Err("当前操作系统不支持 VPN 二次认证".to_string())
     }
 
     #[cfg(target_os = "macos")]
     {
         use tokio::io::AsyncWriteExt;
-        let mut inner = state.inner.lock().await;
-        if let Some(mut stdin) = inner.atrust_stdin.take() {
-            stdin
-                .write_all(format!("{code}\n").as_bytes())
-                .await
-                .map_err(|e| format!("写入二次验证码失败: {e}"))?;
-            // 写完后将其保留，以防万一后续还需要 stdin
-            inner.atrust_stdin = Some(stdin);
-            Ok(())
-        } else {
-            Err("当前未处于等待二次认证验证码的状态".to_string())
+        let (session_id, mut stdin) = {
+            let mut inner = state.inner.lock().await;
+            let Some(stdin) = inner.atrust_stdin.take() else {
+                return Err("当前未处于等待二次认证验证码的状态".to_string());
+            };
+            (inner.atrust_session_id, stdin)
+        };
+
+        // 在释放全局状态锁后写入 stdin，并设 5 秒超时避免子进程阻塞拖死状态锁。
+        let write_result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            stdin.write_all(format!("{code}\n").as_bytes()),
+        )
+        .await;
+
+        let resumed_connecting = {
+            let mut inner = state.inner.lock().await;
+            match write_result {
+                Ok(Ok(())) => {
+                    if inner.atrust_session_id == session_id {
+                        // 写完后将其放回（若会话已切换则直接丢弃旧 stdin 句柄）
+                        inner.atrust_stdin = Some(stdin);
+                    }
+                    if inner.atrust_session_id == session_id
+                        && inner.atrust_status == VpnStatus::Authenticating
+                    {
+                        inner.atrust_status = VpnStatus::Connecting;
+                        inner.atrust_status_message = None;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Ok(Err(error)) => {
+                    if inner.atrust_session_id == session_id {
+                        inner.atrust_stdin = Some(stdin);
+                    }
+                    return Err(format!("写入二次验证码失败: {error}"));
+                }
+                Err(_) => {
+                    return Err("写入二次验证码超时：登录进程未响应输入".to_string());
+                }
+            }
+        };
+
+        if resumed_connecting {
+            let _ = app_handle.emit(
+                "vpn-status-changed",
+                VpnStatePayload {
+                    vpn_type: VpnType::Atrust,
+                    status: VpnStatus::Connecting,
+                    message: "二次验证码已提交，正在建立安全通道...".to_string(),
+                    virtual_ip: None,
+                    uptime: 0,
+                },
+            );
         }
+        Ok(())
     }
 }
 

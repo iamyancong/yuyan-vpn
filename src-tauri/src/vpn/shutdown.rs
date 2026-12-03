@@ -83,6 +83,7 @@ async fn cleanup_local_resources(manager: &VpnManager) {
         mut atrust_child,
         atrust_watcher,
         atrust_readiness_watcher,
+        atrust_route_probe,
         fortinet_config_path,
         atrust_fifo_path,
     ) = {
@@ -90,6 +91,7 @@ async fn cleanup_local_resources(manager: &VpnManager) {
         inner.fortinet_status = VpnStatus::Disconnected;
         inner.fortinet_ip = None;
         inner.fortinet_start_time = None;
+        inner.fortinet_session_id = inner.fortinet_session_id.wrapping_add(1);
         inner.atrust_status = VpnStatus::Disconnected;
         inner.atrust_status_message = None;
         inner.atrust_captcha_submitted = false;
@@ -99,6 +101,10 @@ async fn cleanup_local_resources(manager: &VpnManager) {
         inner.atrust_interface = None;
         inner.atrust_route_ready = false;
         inner.atrust_stack_ready = false;
+        inner.atrust_pending_routes.clear();
+        inner.atrust_route_probe_active = false;
+        inner.atrust_dns_bind_conflict = false;
+        inner.atrust_session_id = inner.atrust_session_id.wrapping_add(1);
         (
             inner.fortinet_child.take(),
             inner.fortinet_watcher.take(),
@@ -106,6 +112,7 @@ async fn cleanup_local_resources(manager: &VpnManager) {
             inner.atrust_child.take(),
             inner.atrust_watcher.take(),
             inner.atrust_readiness_watcher.take(),
+            inner.atrust_route_probe.take(),
             inner.fortinet_config_path.take(),
             inner.atrust_fifo_path.take(),
         )
@@ -122,6 +129,9 @@ async fn cleanup_local_resources(manager: &VpnManager) {
     }
     if let Some(watcher) = atrust_readiness_watcher {
         watcher.abort();
+    }
+    if let Some(route_probe) = atrust_route_probe {
+        route_probe.abort();
     }
     if let Some(child) = fortinet_child.as_mut() {
         let _ = child.kill().await;
