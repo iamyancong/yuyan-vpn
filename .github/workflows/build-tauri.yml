@@ -408,6 +408,10 @@ jobs:
           "$OPENFORTIVPN" --version
           "$ZJU_CONNECT" -version
 
+      - name: Test macOS Rust backend
+        if: runner.os == 'macOS'
+        run: env LC_ALL=C LANG=C cargo test --manifest-path src-tauri/Cargo.toml --lib
+
       - name: Build Tauri App
         run: pnpm run build
         env:

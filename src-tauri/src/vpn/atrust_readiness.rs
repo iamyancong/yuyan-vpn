@@ -33,6 +33,7 @@ pub(crate) struct ReadinessSnapshot {
     pub has_interface: bool,
     pub route_ready: bool,
     pub stack_ready: bool,
+    pub dns_bind_conflict: bool,
 }
 
 impl ReadinessSnapshot {
@@ -63,18 +64,24 @@ pub(crate) fn timeout_user_message(snapshot: ReadinessSnapshot) -> String {
     } else if !snapshot.has_interface {
         "长沙服务器已分配虚拟 IP，但虚拟网卡未就绪，请检查日志".to_string()
     } else if !snapshot.route_ready {
-        "长沙服务器已登录，但内网路由未就绪，请检查日志".to_string()
+        if snapshot.dns_bind_conflict {
+            "长沙服务器已登录，但检测到虚拟网卡或本地 DNS 端口冲突（可能存在残留或外部 aTrust 进程），请检查日志"
+                .to_string()
+        } else {
+            "长沙服务器已登录，但内网路由未就绪，请检查日志".to_string()
+        }
     } else {
         "长沙服务器内网路由已就绪，但 DNS 初始化未完成，请检查日志".to_string()
     }
 }
 
-/** 生成用于诊断日志的 aTrust 就绪超时详情，并在发生网卡抢占时明确标出旧网卡。 */
+/** 生成用于诊断日志的 aTrust 就绪超时详情，并在发生网卡抢占或端口冲突时明确归因。 */
 pub(crate) fn build_timeout_diagnostic(
     snapshot: ReadinessSnapshot,
     expected_interface: Option<&str>,
     probe_route: Option<&str>,
     route_get_output: Option<&str>,
+    route_get_error: Option<&str>,
 ) -> String {
     let missing = snapshot.missing_items();
     let missing_text = if missing.is_empty() {
@@ -85,7 +92,13 @@ pub(crate) fn build_timeout_diagnostic(
     let expected_text = expected_interface.unwrap_or("未知");
     let probe_text = probe_route.unwrap_or("无");
     let actual_interface = route_get_output.and_then(parse_route_get_interface);
-    let actual_text = actual_interface.as_deref().unwrap_or("未知");
+    let actual_text = match actual_interface.as_deref() {
+        Some(iface) => iface.to_string(),
+        None => match route_get_error.map(str::trim).filter(|err| !err.is_empty()) {
+            Some(err) => format!("查询失败({err})"),
+            None => "未知".to_string(),
+        },
+    };
 
     let conflict_note = match (expected_interface, actual_interface.as_deref()) {
         (Some(expected), Some(actual)) if actual != expected => {
@@ -93,9 +106,14 @@ pub(crate) fn build_timeout_diagnostic(
         }
         _ => String::new(),
     };
+    let dns_note = if snapshot.dns_bind_conflict {
+        "；检测到本地 DNS 端口冲突（address already in use，可能存在残留或外部 aTrust 进程）"
+    } else {
+        ""
+    };
 
     format!(
-        "aTrust 连接就绪超时诊断: 缺失项=[{missing_text}], 期望网卡={expected_text}, 探测目标={probe_text}, route -n get 实际网卡={actual_text}{conflict_note}"
+        "aTrust 连接就绪超时诊断: 缺失项=[{missing_text}], 期望网卡={expected_text}, 探测目标={probe_text}, route -n get 实际网卡={actual_text}{conflict_note}{dns_note}"
     )
 }
 
@@ -182,7 +200,7 @@ mod tests {
         );
     }
 
-    /** 验证旧网卡 `utun1025` 顶掉新网卡 `utun1026` 路由时诊断日志给出明确归因。 */
+    /** 验证旧网卡 `utun1025` 顶掉新网卡 `utun1026` 路由、DNS 端口冲突与查询失败时诊断日志给出明确归因。 */
     #[test]
     fn builds_diagnostic_highlighting_hijacked_interface() {
         let snapshot = ReadinessSnapshot {
@@ -190,12 +208,14 @@ mod tests {
             has_interface: true,
             route_ready: false,
             stack_ready: true,
+            dns_bind_conflict: false,
         };
         let diagnostic = build_timeout_diagnostic(
             snapshot,
             Some("utun1026"),
             Some("10.10.90.114/32"),
             Some(ROUTE_GET_UTUN1025),
+            None,
         );
         assert!(diagnostic.contains("route_ready"));
         assert!(diagnostic.contains("utun1026"));
@@ -207,8 +227,24 @@ mod tests {
             Some("utun1026"),
             Some("10.10.90.114/32"),
             Some(ROUTE_GET_UTUN1026),
+            None,
         );
         assert!(!same_iface.contains("占用"));
+
+        let dns_conflict = ReadinessSnapshot {
+            dns_bind_conflict: true,
+            ..snapshot
+        };
+        let conflict_diag = build_timeout_diagnostic(
+            dns_conflict,
+            Some("utun1026"),
+            Some("10.10.90.114/32"),
+            None,
+            Some("route: writing to routing socket: not in table"),
+        );
+        assert!(conflict_diag.contains("查询失败(route: writing to routing socket: not in table)"));
+        assert!(conflict_diag.contains("address already in use"));
+        assert!(timeout_user_message(dns_conflict).contains("DNS 端口冲突"));
     }
 
     /** 验证 `missing_items` 与 `timeout_user_message` 完整覆盖四种超时场景。 */
@@ -219,6 +255,7 @@ mod tests {
             has_interface: false,
             route_ready: false,
             stack_ready: false,
+            dns_bind_conflict: false,
         };
         assert_eq!(
             no_ip.missing_items(),
@@ -234,6 +271,7 @@ mod tests {
             has_interface: false,
             route_ready: false,
             stack_ready: false,
+            dns_bind_conflict: false,
         };
         assert_eq!(
             no_interface.missing_items(),
@@ -249,6 +287,7 @@ mod tests {
             has_interface: true,
             route_ready: false,
             stack_ready: false,
+            dns_bind_conflict: false,
         };
         assert_eq!(no_route.missing_items(), vec!["route_ready", "stack_ready"]);
         assert_eq!(
@@ -261,6 +300,7 @@ mod tests {
             has_interface: true,
             route_ready: true,
             stack_ready: false,
+            dns_bind_conflict: false,
         };
         assert_eq!(no_stack.missing_items(), vec!["stack_ready"]);
         assert_eq!(

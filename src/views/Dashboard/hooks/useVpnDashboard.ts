@@ -201,6 +201,10 @@ export function useVpnDashboard() {
 
   // 触发 Fortinet 连接（前置检查 sudo）
   const toggleFortinet = async () => {
+    if (fortinetState.value.status === 'disconnecting') {
+      message.info('正在断开，请稍候');
+      return;
+    }
     if (fortinetState.value.status === 'connected' || fortinetState.value.status === 'connecting') {
       fortinetState.value.status = 'disconnecting';
       fortinetState.value.message = '正在断开...';
@@ -223,6 +227,10 @@ export function useVpnDashboard() {
 
   // 触发 aTrust 连接（前置检查 sudo）
   const toggleAtrust = async () => {
+    if (atrustState.value.status === 'disconnecting') {
+      message.info('正在断开，请稍候');
+      return;
+    }
     if (atrustState.value.status === 'authenticating') {
       if (captchaUrl.value) {
         captchaVisible.value = true;
@@ -264,11 +272,19 @@ export function useVpnDashboard() {
 
   // 一键同时连接两套 VPN
   const connectBoth = async () => {
-    const fActive = fortinetState.value.status === 'connected' || fortinetState.value.status === 'connecting' || fortinetState.value.status === 'authenticating';
-    const aActive = atrustState.value.status === 'connected' || atrustState.value.status === 'connecting' || atrustState.value.status === 'authenticating';
+    const fActive =
+      fortinetState.value.status === 'connected' ||
+      fortinetState.value.status === 'connecting' ||
+      fortinetState.value.status === 'authenticating' ||
+      fortinetState.value.status === 'disconnecting';
+    const aActive =
+      atrustState.value.status === 'connected' ||
+      atrustState.value.status === 'connecting' ||
+      atrustState.value.status === 'authenticating' ||
+      atrustState.value.status === 'disconnecting';
 
     if (fActive && aActive) {
-      message.info('所有 VPN 均已连接或正在连接中');
+      message.info('所有 VPN 均已连接或正在切换状态中');
       return;
     }
 
@@ -298,11 +314,19 @@ export function useVpnDashboard() {
   };
 
   const doConnectBoth = async () => {
-    const fActive = fortinetState.value.status === 'connected' || fortinetState.value.status === 'connecting' || fortinetState.value.status === 'authenticating';
-    const aActive = atrustState.value.status === 'connected' || atrustState.value.status === 'connecting' || atrustState.value.status === 'authenticating';
+    const fActive =
+      fortinetState.value.status === 'connected' ||
+      fortinetState.value.status === 'connecting' ||
+      fortinetState.value.status === 'authenticating' ||
+      fortinetState.value.status === 'disconnecting';
+    const aActive =
+      atrustState.value.status === 'connected' ||
+      atrustState.value.status === 'connecting' ||
+      atrustState.value.status === 'authenticating' ||
+      atrustState.value.status === 'disconnecting';
 
     if (fActive && aActive) {
-      message.info('所有 VPN 均已连接或正在连接中');
+      message.info('所有 VPN 均已连接或正在切换状态中');
       return;
     }
 
