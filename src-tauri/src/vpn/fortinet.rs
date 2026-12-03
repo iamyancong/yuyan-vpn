@@ -1444,7 +1444,15 @@ pub async fn connect_fortinet(
         let username = fortinet_config.username.clone();
         let custom_routes = fortinet_config.custom_routes;
 
-        let sudo_password = {
+        let (
+            sudo_password,
+            old_child,
+            old_watcher,
+            old_network_watcher,
+            old_gateway_host,
+            old_mihomo_state,
+            old_config_path,
+        ) = {
             let mut inner = state.inner.lock().await;
             if matches!(
                 inner.fortinet_status,
@@ -1459,9 +1467,57 @@ pub async fn connect_fortinet(
             inner.fortinet_status = VpnStatus::Connecting;
             inner.fortinet_start_time = Some(std::time::Instant::now());
             inner.fortinet_ip = None;
-            inner.fortinet_gateway_host = None;
-            sudo_password
+            (
+                sudo_password,
+                inner.fortinet_child.take(),
+                inner.fortinet_watcher.take(),
+                inner.fortinet_network_watcher.take(),
+                inner.fortinet_gateway_host.take(),
+                inner.fortinet_mihomo_state.take(),
+                inner.fortinet_config_path.take(),
+            )
         };
+
+        let had_stale_handles = old_child.is_some()
+            || old_watcher.is_some()
+            || old_network_watcher.is_some()
+            || old_gateway_host.is_some()
+            || old_mihomo_state.is_some()
+            || old_config_path.is_some();
+
+        if let Some(watcher) = old_watcher {
+            watcher.abort();
+        }
+        if let Some(network_watcher) = old_network_watcher {
+            network_watcher.abort();
+        }
+        if let Some(mut old_child) = old_child {
+            if let Some(process_id) = old_child.id() {
+                macos_process::terminate_managed_sidecar(
+                    &sudo_password,
+                    Some(process_id),
+                    "openfortivpn",
+                    true,
+                )
+                .await;
+            }
+            let _ = old_child.kill().await;
+        }
+        if let Some(config_path) = old_config_path {
+            let _ = tokio::fs::remove_file(config_path).await;
+        }
+        if let Some(gateway_host) = old_gateway_host {
+            remove_gateway_route(&sudo_password, &gateway_host).await;
+        }
+        restore_mihomo_interface(old_mihomo_state).await;
+        if had_stale_handles {
+            emit_vpn_log(
+                &app_handle,
+                VpnType::Fortinet,
+                "检测到上一次北京服务器会话的残留进程，已回收后重新连接",
+            );
+        }
+
         // 清理当前 App 旧版本或异常退出遗留的引擎进程，避免与本次会话争用，且不误伤外部/调试实例。
         macos_process::terminate_app_sidecar(&sudo_password, "openfortivpn").await;
         if let Err(error) = state.inner().ensure_connections_allowed() {

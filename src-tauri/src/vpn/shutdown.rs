@@ -99,6 +99,9 @@ async fn cleanup_local_resources(manager: &VpnManager) {
         inner.atrust_interface = None;
         inner.atrust_route_ready = false;
         inner.atrust_stack_ready = false;
+        inner.atrust_pending_routes.clear();
+        inner.atrust_route_probe_active = false;
+        inner.atrust_session_id = inner.atrust_session_id.wrapping_add(1);
         (
             inner.fortinet_child.take(),
             inner.fortinet_watcher.take(),

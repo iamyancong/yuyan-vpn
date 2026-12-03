@@ -1,3 +1,4 @@
+use super::atrust_readiness;
 #[cfg(target_os = "macos")]
 use super::macos_process;
 #[cfg(target_os = "macos")]
@@ -225,6 +226,8 @@ async fn mark_start_error(manager: &VpnManager) {
     inner.atrust_interface = None;
     inner.atrust_route_ready = false;
     inner.atrust_stack_ready = false;
+    inner.atrust_pending_routes.clear();
+    inner.atrust_route_probe_active = false;
 }
 
 /** 清理当前 App 旧版本或异常退出遗留的 zju-connect 进程（优雅停止 + 强杀兜底）。 */
@@ -245,20 +248,94 @@ async fn terminate_managed_client(sudo_password: &str, process_id: u32) {
     .await;
 }
 
-/** 验证指定目标是否确实由 aTrust 创建的虚拟接口承载。 */
-async fn route_uses_interface(route: &str, interface_name: &str) -> bool {
-    let destination = route.split('/').next().unwrap_or(route);
-    tokio::process::Command::new("route")
+/** 查询目标地址在系统路由表中的 `route -n get` 原始输出。 */
+async fn route_get_output(destination: &str) -> Option<String> {
+    let route_bin = if std::path::Path::new("/sbin/route").exists() {
+        "/sbin/route"
+    } else {
+        "route"
+    };
+    let output = tokio::process::Command::new(route_bin)
         .args(["-n", "get", destination])
         .output()
         .await
-        .map(|output| {
-            output.status.success()
-                && String::from_utf8_lossy(&output.stdout)
-                    .lines()
-                    .any(|line| line.trim() == format!("interface: {interface_name}"))
-        })
-        .unwrap_or(false)
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/** 验证指定目标是否确实由 aTrust 创建的虚拟接口承载。 */
+async fn route_uses_interface(route: &str, interface_name: &str) -> bool {
+    let destination = atrust_readiness::route_destination(route);
+    let Some(output) = route_get_output(destination).await else {
+        return false;
+    };
+    atrust_readiness::parse_route_get_interface(&output).as_deref() == Some(interface_name)
+}
+
+/** 启动唯一的内网路由探活任务，避免每条 `Add route to` 日志重复派生协程。 */
+fn spawn_route_probe(
+    manager: Arc<Mutex<VpnManagerInner>>,
+    app_handle: AppHandle,
+    session_id: u64,
+    interface_name: String,
+) {
+    tokio::spawn(async move {
+        let start = std::time::Instant::now();
+        loop {
+            let pending_routes = {
+                let inner = manager.lock().await;
+                if inner.atrust_session_id != session_id
+                    || inner.atrust_route_ready
+                    || !matches!(
+                        inner.atrust_status,
+                        VpnStatus::Connecting | VpnStatus::Authenticating
+                    )
+                {
+                    break;
+                }
+                inner.atrust_pending_routes.clone()
+            };
+
+            let mut matched = false;
+            for route in &pending_routes {
+                if route_uses_interface(route, &interface_name).await {
+                    matched = true;
+                    break;
+                }
+            }
+
+            if matched {
+                let should_emit = {
+                    let mut inner = manager.lock().await;
+                    if inner.atrust_session_id == session_id
+                        && matches!(
+                            inner.atrust_status,
+                            VpnStatus::Connecting | VpnStatus::Authenticating
+                        )
+                    {
+                        inner.atrust_route_ready = true;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_emit {
+                    emit_connected_if_ready(&manager, &app_handle).await;
+                }
+                break;
+            }
+
+            tokio::time::sleep(atrust_readiness::route_probe_interval(start.elapsed())).await;
+        }
+
+        let mut inner = manager.lock().await;
+        if inner.atrust_session_id == session_id {
+            inner.atrust_route_probe_active = false;
+        }
+    });
 }
 
 /** 仅当虚拟 IP、虚拟接口和至少一条服务端路由均就绪时标记长沙 VPN 可用。 */
@@ -311,6 +388,7 @@ async fn handle_client_log(
     text: String,
     manager: &Arc<Mutex<VpnManagerInner>>,
     app_handle: &AppHandle,
+    session_id: u64,
 ) {
     let lower_text = text.to_lowercase();
     emit_vpn_log(app_handle, VpnType::Atrust, text.clone());
@@ -324,7 +402,10 @@ async fn handle_client_log(
     }
 
     if lower_text.contains("captcha code received from browser") {
-        manager.lock().await.atrust_captcha_submitted = true;
+        let mut inner = manager.lock().await;
+        if inner.atrust_session_id == session_id {
+            inner.atrust_captcha_submitted = true;
+        }
         return;
     }
 
@@ -333,6 +414,9 @@ async fn handle_client_log(
         let is_credential_error = is_atrust_credential_error(&server_message);
         let status = {
             let mut inner = manager.lock().await;
+            if inner.atrust_session_id != session_id {
+                return;
+            }
             let should_report =
                 should_report_atrust_server_error(&server_message, inner.atrust_captcha_submitted);
             if !should_report {
@@ -371,10 +455,18 @@ async fn handle_client_log(
         .map(|(_, value)| value.trim().to_string())
         .filter(|value| !value.is_empty());
     if let Some(ip) = received_ip {
-        let mut inner = manager.lock().await;
-        inner.atrust_ip = Some(ip.clone());
-        drop(inner);
-        emit_connected_if_ready(manager, app_handle).await;
+        let should_emit = {
+            let mut inner = manager.lock().await;
+            if inner.atrust_session_id == session_id {
+                inner.atrust_ip = Some(ip);
+                true
+            } else {
+                false
+            }
+        };
+        if should_emit {
+            emit_connected_if_ready(manager, app_handle).await;
+        }
     }
 
     if let Some((_, value)) = text.split_once("Interface Name:") {
@@ -385,8 +477,35 @@ async fn handle_client_log(
             .trim()
             .to_string();
         if !interface_name.is_empty() {
-            manager.lock().await.atrust_interface = Some(interface_name);
-            emit_connected_if_ready(manager, app_handle).await;
+            let (same_session, should_probe) = {
+                let mut inner = manager.lock().await;
+                if inner.atrust_session_id != session_id {
+                    (false, false)
+                } else {
+                    inner.atrust_interface = Some(interface_name.clone());
+                    let start_probe = atrust_readiness::should_start_route_probe(
+                        inner.atrust_route_ready,
+                        inner.atrust_route_probe_active,
+                        true,
+                        !inner.atrust_pending_routes.is_empty(),
+                    );
+                    if start_probe {
+                        inner.atrust_route_probe_active = true;
+                    }
+                    (true, start_probe)
+                }
+            };
+            if should_probe {
+                spawn_route_probe(
+                    manager.clone(),
+                    app_handle.clone(),
+                    session_id,
+                    interface_name,
+                );
+            }
+            if same_session {
+                emit_connected_if_ready(manager, app_handle).await;
+            }
         }
     }
 
@@ -395,55 +514,65 @@ async fn handle_client_log(
         .map(|(_, value)| value.trim().to_string())
         .filter(|value| !value.is_empty())
     {
-        let (interface_name, route_already_ready) = {
-            let inner = manager.lock().await;
-            (inner.atrust_interface.clone(), inner.atrust_route_ready)
-        };
-        if !route_already_ready {
-            if let Some(interface_name) = interface_name {
-                // 异步探活路由生效，避免每条 `Add route to` 日志阻塞 stdout/stderr 消费长达 2 秒。
-                let route_manager = manager.clone();
-                let route_app = app_handle.clone();
-                tokio::spawn(async move {
-                    for _ in 0..20 {
-                        let still_active = {
-                            let inner = route_manager.lock().await;
-                            !inner.atrust_route_ready
-                                && matches!(
-                                    inner.atrust_status,
-                                    VpnStatus::Connecting
-                                        | VpnStatus::Authenticating
-                                        | VpnStatus::Connected
-                                )
-                        };
-                        if !still_active {
-                            return;
-                        }
-                        if route_uses_interface(&route, &interface_name).await {
-                            route_manager.lock().await.atrust_route_ready = true;
-                            emit_connected_if_ready(&route_manager, &route_app).await;
-                            return;
-                        }
-                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    }
-                });
+        let probe_interface = {
+            let mut inner = manager.lock().await;
+            if inner.atrust_session_id != session_id {
+                None
+            } else {
+                atrust_readiness::push_pending_route(&mut inner.atrust_pending_routes, &route);
+                let start_probe = atrust_readiness::should_start_route_probe(
+                    inner.atrust_route_ready,
+                    inner.atrust_route_probe_active,
+                    inner.atrust_interface.is_some(),
+                    !inner.atrust_pending_routes.is_empty(),
+                );
+                if start_probe {
+                    inner.atrust_route_probe_active = true;
+                    inner.atrust_interface.clone()
+                } else {
+                    None
+                }
             }
+        };
+        if let Some(interface_name) = probe_interface {
+            spawn_route_probe(
+                manager.clone(),
+                app_handle.clone(),
+                session_id,
+                interface_name,
+            );
         }
     }
 
     if text.contains("Use DNS server ") || text.contains("No DNS server provided by server") {
-        manager.lock().await.atrust_stack_ready = true;
-        emit_connected_if_ready(manager, app_handle).await;
+        let should_emit = {
+            let mut inner = manager.lock().await;
+            if inner.atrust_session_id == session_id {
+                inner.atrust_stack_ready = true;
+                true
+            } else {
+                false
+            }
+        };
+        if should_emit {
+            emit_connected_if_ready(manager, app_handle).await;
+        }
     }
 
     if text.contains("SOCKS5 server listening on") || text.contains("HTTP server listening on") {
+        let virtual_ip = {
+            let inner = manager.lock().await;
+            (inner.atrust_session_id == session_id)
+                .then(|| inner.atrust_ip.clone())
+                .flatten()
+        };
         let _ = app_handle.emit(
             "vpn-status-changed",
             VpnStatePayload {
                 vpn_type: VpnType::Atrust,
                 status: VpnStatus::Connecting,
                 message: "长沙服务器认证成功，正在配置内网路由...".to_string(),
-                virtual_ip: manager.lock().await.atrust_ip.clone(),
+                virtual_ip,
                 uptime: 0,
             },
         );
@@ -456,40 +585,58 @@ async fn handle_client_log(
             .unwrap_or_default()
             .to_string();
         if !url.is_empty() {
-            let mut inner = manager.lock().await;
-            inner.atrust_status = VpnStatus::Authenticating;
-            inner.atrust_captcha_submitted = false;
-            drop(inner);
-            let _ = app_handle.emit(
-                "vpn-captcha-required",
-                VpnCaptchaPayload {
-                    vpn_type: VpnType::Atrust,
-                    url,
-                },
-            );
+            let updated = {
+                let mut inner = manager.lock().await;
+                if inner.atrust_session_id == session_id {
+                    inner.atrust_status = VpnStatus::Authenticating;
+                    inner.atrust_captcha_submitted = false;
+                    true
+                } else {
+                    false
+                }
+            };
+            if updated {
+                let _ = app_handle.emit(
+                    "vpn-captcha-required",
+                    VpnCaptchaPayload {
+                        vpn_type: VpnType::Atrust,
+                        url,
+                    },
+                );
+            }
         }
         return;
     }
 
     if is_mfa_prompt(&text) {
-        manager.lock().await.atrust_status = VpnStatus::Authenticating;
-        let _ = app_handle.emit(
-            "vpn-status-changed",
-            VpnStatePayload {
-                vpn_type: VpnType::Atrust,
-                status: VpnStatus::Authenticating,
-                message: "等待二次验证...".to_string(),
-                virtual_ip: None,
-                uptime: 0,
-            },
-        );
-        let _ = app_handle.emit(
-            "vpn-auth-required",
-            super::VpnAuthPayload {
-                vpn_type: VpnType::Atrust,
-                prompt: text,
-            },
-        );
+        let updated = {
+            let mut inner = manager.lock().await;
+            if inner.atrust_session_id == session_id {
+                inner.atrust_status = VpnStatus::Authenticating;
+                true
+            } else {
+                false
+            }
+        };
+        if updated {
+            let _ = app_handle.emit(
+                "vpn-status-changed",
+                VpnStatePayload {
+                    vpn_type: VpnType::Atrust,
+                    status: VpnStatus::Authenticating,
+                    message: "等待二次验证...".to_string(),
+                    virtual_ip: None,
+                    uptime: 0,
+                },
+            );
+            let _ = app_handle.emit(
+                "vpn-auth-required",
+                super::VpnAuthPayload {
+                    vpn_type: VpnType::Atrust,
+                    prompt: text,
+                },
+            );
+        }
     } else if lower_text.contains("incorrect password")
         || lower_text.contains("vpn client setup error")
         || lower_text.contains("login error:")
@@ -497,6 +644,9 @@ async fn handle_client_log(
     {
         let message = {
             let mut inner = manager.lock().await;
+            if inner.atrust_session_id != session_id {
+                return;
+            }
             let message = inner
                 .atrust_status_message
                 .clone()
@@ -587,7 +737,15 @@ pub async fn connect_atrust(
         let host = atrust_config.host;
         let port = atrust_config.port;
         let username = atrust_config.username;
-        let sudo_pass = {
+        let (
+            sudo_pass,
+            session_id,
+            old_child,
+            old_watcher,
+            old_readiness_watcher,
+            old_fifo_path,
+            old_stdin,
+        ) = {
             let mut inner = state.inner.lock().await;
             if inner.atrust_status == VpnStatus::Connecting
                 || inner.atrust_status == VpnStatus::Authenticating
@@ -601,6 +759,8 @@ pub async fn connect_atrust(
                 .clone()
                 .ok_or("请先配置并验证系统 Sudo 提权密码")?;
 
+            inner.atrust_session_id = inner.atrust_session_id.wrapping_add(1);
+            let session_id = inner.atrust_session_id;
             inner.atrust_status = VpnStatus::Connecting;
             inner.atrust_status_message = None;
             inner.atrust_captcha_submitted = false;
@@ -609,9 +769,52 @@ pub async fn connect_atrust(
             inner.atrust_interface = None;
             inner.atrust_route_ready = false;
             inner.atrust_stack_ready = false;
-            sudo_pass
+            inner.atrust_pending_routes.clear();
+            inner.atrust_route_probe_active = false;
+            (
+                sudo_pass,
+                session_id,
+                inner.atrust_child.take(),
+                inner.atrust_watcher.take(),
+                inner.atrust_readiness_watcher.take(),
+                inner.atrust_fifo_path.take(),
+                inner.atrust_stdin.take(),
+            )
         };
         drop(config_guard);
+        drop(old_stdin);
+
+        let had_stale_handles = old_child.is_some()
+            || old_watcher.is_some()
+            || old_readiness_watcher.is_some()
+            || old_fifo_path.is_some();
+
+        if let Some(watcher) = old_watcher {
+            watcher.abort();
+        }
+        if let Some(readiness_watcher) = old_readiness_watcher {
+            readiness_watcher.abort();
+        }
+        if let Some(mut old_child) = old_child {
+            macos_process::terminate_managed_sidecar(
+                &sudo_pass,
+                old_child.id(),
+                "zju-connect",
+                true,
+            )
+            .await;
+            let _ = old_child.kill().await;
+        }
+        if let Some(old_fifo_path) = old_fifo_path {
+            let _ = tokio::fs::remove_file(old_fifo_path).await;
+        }
+        if had_stale_handles {
+            emit_vpn_log(
+                &app_handle,
+                VpnType::Atrust,
+                "检测到上一次 aTrust 会话的残留进程，已回收后重新连接",
+            );
+        }
 
         terminate_stale_client(&sudo_pass).await;
         if let Err(error) = state.inner().ensure_connections_allowed() {
@@ -863,7 +1066,7 @@ client_data_file = "{}"
             let stdout_task = async move {
                 let mut reader_out = BufReader::new(stdout).lines();
                 while let Ok(Some(text)) = reader_out.next_line().await {
-                    handle_client_log(text, &out_manager, &out_app).await;
+                    handle_client_log(text, &out_manager, &out_app, session_id).await;
                 }
             };
             let err_manager = manager_clone.clone();
@@ -871,77 +1074,199 @@ client_data_file = "{}"
             let stderr_task = async move {
                 let mut reader_err = BufReader::new(stderr).lines();
                 while let Ok(Some(text)) = reader_err.next_line().await {
-                    handle_client_log(text, &err_manager, &err_app).await;
+                    handle_client_log(text, &err_manager, &err_app, session_id).await;
                 }
             };
             tokio::join!(stdout_task, stderr_task);
 
             // 进程退出处理
-            let mut inner_lock = manager_clone.lock().await;
-            let exit_status = if inner_lock.atrust_status == VpnStatus::Disconnecting {
-                VpnStatus::Disconnected
-            } else {
-                VpnStatus::Error
+            let exit_info = {
+                let mut inner_lock = manager_clone.lock().await;
+                if inner_lock.atrust_session_id != session_id {
+                    None
+                } else {
+                    let exit_status = if inner_lock.atrust_status == VpnStatus::Disconnecting {
+                        VpnStatus::Disconnected
+                    } else {
+                        VpnStatus::Error
+                    };
+                    let exit_message = if exit_status == VpnStatus::Error {
+                        inner_lock
+                            .atrust_status_message
+                            .clone()
+                            .unwrap_or_else(|| "aTrust 进程意外退出，请检查日志".to_string())
+                    } else {
+                        inner_lock.atrust_status_message = None;
+                        "已断开".to_string()
+                    };
+                    inner_lock.atrust_status = exit_status;
+                    inner_lock.atrust_captcha_submitted = false;
+                    inner_lock.atrust_ip = None;
+                    inner_lock.atrust_start_time = None;
+                    inner_lock.atrust_stdin = None;
+                    inner_lock.atrust_child = None;
+                    inner_lock.atrust_interface = None;
+                    inner_lock.atrust_route_ready = false;
+                    inner_lock.atrust_stack_ready = false;
+                    inner_lock.atrust_pending_routes.clear();
+                    inner_lock.atrust_route_probe_active = false;
+                    if let Some(readiness_watcher) = inner_lock.atrust_readiness_watcher.take() {
+                        readiness_watcher.abort();
+                    }
+                    Some((exit_status, exit_message))
+                }
             };
-            let exit_message = if exit_status == VpnStatus::Error {
-                inner_lock
-                    .atrust_status_message
-                    .clone()
-                    .unwrap_or_else(|| "aTrust 进程意外退出，请检查日志".to_string())
-            } else {
-                inner_lock.atrust_status_message = None;
-                "已断开".to_string()
-            };
-            inner_lock.atrust_status = exit_status;
-            inner_lock.atrust_captcha_submitted = false;
-            inner_lock.atrust_ip = None;
-            inner_lock.atrust_start_time = None;
-            inner_lock.atrust_stdin = None;
-            inner_lock.atrust_child = None;
-            inner_lock.atrust_interface = None;
-            inner_lock.atrust_route_ready = false;
-            inner_lock.atrust_stack_ready = false;
 
-            let _ = app_handle_clone.emit(
-                "vpn-status-changed",
-                VpnStatePayload {
-                    vpn_type: VpnType::Atrust,
-                    status: exit_status,
-                    message: exit_message,
-                    virtual_ip: None,
-                    uptime: 0,
-                },
-            );
+            if let Some((exit_status, exit_message)) = exit_info {
+                let _ = app_handle_clone.emit(
+                    "vpn-status-changed",
+                    VpnStatePayload {
+                        vpn_type: VpnType::Atrust,
+                        status: exit_status,
+                        message: exit_message,
+                        virtual_ip: None,
+                        uptime: 0,
+                    },
+                );
+            }
         });
 
         let readiness_manager = state.inner.clone();
         let readiness_app = app_handle.clone();
+        let readiness_sudo_pass = sudo_pass.clone();
         let readiness_watcher = tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(45)).await;
-            let should_report = {
-                let mut inner = readiness_manager.lock().await;
-                if inner.atrust_status != VpnStatus::Connecting {
-                    false
-                } else {
-                    inner.atrust_status = VpnStatus::Error;
-                    inner.atrust_status_message =
-                        Some("长沙服务器已登录，但内网路由未就绪，请检查日志".to_string());
-                    inner.atrust_captcha_submitted = false;
-                    inner.atrust_start_time = None;
-                    true
+            let poll_interval = std::time::Duration::from_millis(500);
+            let mut connecting_elapsed = std::time::Duration::ZERO;
+            let mut ip_observed_at: Option<std::time::Instant> = None;
+            let mut last_tick = std::time::Instant::now();
+
+            loop {
+                tokio::time::sleep(poll_interval).await;
+                let now = std::time::Instant::now();
+                let delta = now.saturating_duration_since(last_tick);
+                last_tick = now;
+
+                let poll_state = {
+                    let inner = readiness_manager.lock().await;
+                    if inner.atrust_session_id != session_id
+                        || matches!(
+                            inner.atrust_status,
+                            VpnStatus::Connected
+                                | VpnStatus::Disconnected
+                                | VpnStatus::Disconnecting
+                                | VpnStatus::Error
+                        )
+                    {
+                        return;
+                    }
+                    (
+                        inner.atrust_status,
+                        atrust_readiness::ReadinessSnapshot {
+                            has_ip: inner.atrust_ip.is_some(),
+                            has_interface: inner.atrust_interface.is_some(),
+                            route_ready: inner.atrust_route_ready,
+                            stack_ready: inner.atrust_stack_ready,
+                        },
+                        inner.atrust_interface.clone(),
+                        inner.atrust_pending_routes.first().cloned(),
+                    )
+                };
+
+                let (status, snapshot, expected_interface, first_pending_route) = poll_state;
+                if status == VpnStatus::Authenticating {
+                    continue;
                 }
-            };
-            if should_report {
+
+                connecting_elapsed += delta;
+                if snapshot.has_ip {
+                    ip_observed_at.get_or_insert(now);
+                }
+
+                let since_ip = ip_observed_at.map(|at| now.saturating_duration_since(at));
+                if !atrust_readiness::readiness_timed_out(connecting_elapsed, since_ip) {
+                    continue;
+                }
+
+                let route_output = match first_pending_route.as_deref() {
+                    Some(route) => route_get_output(atrust_readiness::route_destination(route)).await,
+                    None => None,
+                };
+                let diagnostic = atrust_readiness::build_timeout_diagnostic(
+                    snapshot,
+                    expected_interface.as_deref(),
+                    first_pending_route.as_deref(),
+                    route_output.as_deref(),
+                );
+                emit_vpn_log(&readiness_app, VpnType::Atrust, diagnostic);
+
+                let cleanup_handles = {
+                    let mut inner = readiness_manager.lock().await;
+                    if inner.atrust_session_id != session_id
+                        || inner.atrust_status != VpnStatus::Connecting
+                    {
+                        None
+                    } else {
+                        let latest_snapshot = atrust_readiness::ReadinessSnapshot {
+                            has_ip: inner.atrust_ip.is_some(),
+                            has_interface: inner.atrust_interface.is_some(),
+                            route_ready: inner.atrust_route_ready,
+                            stack_ready: inner.atrust_stack_ready,
+                        };
+                        let user_message = atrust_readiness::timeout_user_message(latest_snapshot);
+                        inner.atrust_status = VpnStatus::Error;
+                        inner.atrust_status_message = Some(user_message.clone());
+                        inner.atrust_captcha_submitted = false;
+                        inner.atrust_start_time = None;
+                        inner.atrust_ip = None;
+                        inner.atrust_interface = None;
+                        inner.atrust_route_ready = false;
+                        inner.atrust_stack_ready = false;
+                        inner.atrust_stdin = None;
+                        inner.atrust_pending_routes.clear();
+                        inner.atrust_route_probe_active = false;
+                        let self_handle = inner.atrust_readiness_watcher.take();
+                        drop(self_handle);
+                        Some((
+                            user_message,
+                            inner.atrust_child.take(),
+                            inner.atrust_watcher.take(),
+                            inner.atrust_fifo_path.take(),
+                        ))
+                    }
+                };
+
+                let Some((user_message, child, watcher, fifo_path)) = cleanup_handles else {
+                    return;
+                };
+
+                if let Some(watcher) = watcher {
+                    watcher.abort();
+                }
+                let child_pid = child.as_ref().and_then(|child| child.id());
+                macos_process::terminate_managed_sidecar(
+                    &readiness_sudo_pass,
+                    child_pid,
+                    "zju-connect",
+                    true,
+                )
+                .await;
+                if let Some(mut child) = child {
+                    let _ = child.kill().await;
+                }
+                if let Some(fifo_path) = fifo_path {
+                    let _ = tokio::fs::remove_file(fifo_path).await;
+                }
                 let _ = readiness_app.emit(
                     "vpn-status-changed",
                     VpnStatePayload {
                         vpn_type: VpnType::Atrust,
                         status: VpnStatus::Error,
-                        message: "长沙服务器已登录，但内网路由未就绪，请检查日志".to_string(),
+                        message: user_message,
                         virtual_ip: None,
                         uptime: 0,
                     },
                 );
+                return;
             }
         });
 
@@ -951,7 +1276,7 @@ client_data_file = "{}"
         let mut readiness_watcher = Some(readiness_watcher);
         let should_abort_for_shutdown = {
             let mut inner = state.inner.lock().await;
-            if state.inner().is_shutting_down() {
+            if state.inner().is_shutting_down() || inner.atrust_session_id != session_id {
                 true
             } else {
                 inner.atrust_stdin = stdin.take();
@@ -977,12 +1302,19 @@ client_data_file = "{}"
             }
             let _ = tokio::fs::remove_file(&pipe_path).await;
             let mut inner = state.inner.lock().await;
-            inner.atrust_fifo_path = None;
-            inner.atrust_status = VpnStatus::Disconnected;
-            inner.atrust_status_message = None;
-            inner.atrust_captcha_submitted = false;
-            inner.atrust_start_time = None;
-            inner.atrust_ip = None;
+            if inner.atrust_session_id == session_id {
+                inner.atrust_fifo_path = None;
+                inner.atrust_status = VpnStatus::Disconnected;
+                inner.atrust_status_message = None;
+                inner.atrust_captcha_submitted = false;
+                inner.atrust_start_time = None;
+                inner.atrust_ip = None;
+                inner.atrust_interface = None;
+                inner.atrust_route_ready = false;
+                inner.atrust_stack_ready = false;
+                inner.atrust_pending_routes.clear();
+                inner.atrust_route_probe_active = false;
+            }
             return Err("应用正在安全退出，已回收 aTrust 连接进程".to_string());
         }
 
@@ -1051,6 +1383,8 @@ pub async fn disconnect_atrust_managed(
             inner.atrust_interface = None;
             inner.atrust_route_ready = false;
             inner.atrust_stack_ready = false;
+            inner.atrust_pending_routes.clear();
+            inner.atrust_route_probe_active = false;
         }
 
         let _ = app_handle.emit(

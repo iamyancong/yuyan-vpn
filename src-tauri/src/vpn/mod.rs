@@ -7,10 +7,11 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::Mutex;
 
 pub mod atrust;
+pub(crate) mod atrust_readiness;
 pub mod fortinet;
 #[cfg(target_os = "macos")]
 mod macos_events;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 pub(crate) mod macos_process;
 mod network_guard;
 pub mod shutdown;
@@ -387,6 +388,9 @@ pub struct VpnManagerInner {
     pub atrust_stack_ready: bool,
     pub atrust_fifo_path: Option<std::path::PathBuf>,
     pub atrust_readiness_watcher: Option<tokio::task::JoinHandle<()>>,
+    pub atrust_pending_routes: Vec<String>,
+    pub atrust_route_probe_active: bool,
+    pub atrust_session_id: u64,
 
     // Windows UAC helper 会话；不保存或伪造 Windows 登录密码。
     #[cfg(target_os = "windows")]
@@ -440,6 +444,9 @@ impl VpnManager {
                 atrust_stack_ready: false,
                 atrust_fifo_path: None,
                 atrust_readiness_watcher: None,
+                atrust_pending_routes: Vec::new(),
+                atrust_route_probe_active: false,
+                atrust_session_id: 0,
                 #[cfg(target_os = "windows")]
                 windows_helper_pipe: None,
                 #[cfg(target_os = "windows")]
