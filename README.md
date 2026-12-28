@@ -76,9 +76,9 @@ yuyan-vpn/
 │   │   ├── Settings/        # 登录信息（网络参数由安装包内置）
 │   │   └── Console/         # 日志终端（实时流式查看 VPN 日志）
 │   ├── layouts/             # 框架布局组件
-│   ├── api/                 # 与 Tauri Command 交互的接口封装
 │   ├── components/          # 公共组件
-│   ├── hooks/ & composables/# 组合式逻辑与主题管理
+│   ├── hooks/               # 组合式逻辑与主题管理
+│   ├── utils/               # 平台检测、配置码与通用工具函数
 │   ├── router/              # 路由配置
 │   └── main.ts              # 应用入口
 ├── src-tauri/               # Tauri Rust 后端
@@ -178,4 +178,4 @@ pnpm build
 
 ## 📄 许可
 
-私有项目，仅供内部及团队授权使用。
+本仓库源码公开托管，但项目仅供内部及团队授权使用。

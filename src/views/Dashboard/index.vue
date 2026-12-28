@@ -251,6 +251,7 @@ const isAnyConnecting = computed(() => {
         <iframe
           v-if="captchaUrl"
           :src="captchaUrl"
+          sandbox="allow-scripts allow-forms allow-same-origin"
           style="width: 100%; height: 100%; border: none; background: #ffffff;"
         />
       </div>

@@ -3,6 +3,7 @@ import { useRouter } from 'vue-router';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { message } from 'ant-design-vue';
+import { isAllowedCaptchaUrl } from '@/utils/captchaUrl';
 import { isTauri } from '@/utils/env';
 
 /** 前端内部事件：要求 Dashboard 继续完成托盘 VPN 动作。 */
@@ -162,7 +163,7 @@ export const useTrayIntegration = () => {
 
   /** 唤起 Dashboard 并转发 aTrust 图形验证码。 */
   const handleVpnCaptchaRequired = async (payload: VpnCaptchaEventPayload) => {
-    if (payload.vpnType !== 'Atrust' || !payload.url) return;
+    if (payload.vpnType !== 'Atrust' || !payload.url || !isAllowedCaptchaUrl(payload.url)) return;
     if (await revealAndNavigate('/dashboard')) {
       dispatchWindowEvent(VPN_CAPTCHA_FORWARD_EVENT, payload);
     }

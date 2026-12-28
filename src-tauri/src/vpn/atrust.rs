@@ -906,36 +906,332 @@ async fn handle_client_log(text: String, ctx: &AtrustLogContext) {
     }
 }
 
-/// 创建虚拟浏览器启动脚本以静默屏蔽外部浏览器打开
-async fn setup_dummy_openers(dummy_bin_dir: &std::path::Path) -> Result<(), String> {
-    std::fs::create_dir_all(dummy_bin_dir).map_err(|e| format!("无法创建 dummy_bin 目录: {e}"))?;
+/** macOS 受保护系统父目录（`root:wheel 0755`，避免使用对 `admin` 组可写的 `/Library/Application Support`）。 */
+const SYSTEM_DUMMY_BIN_PARENT_DIR: &str = "/private/var/db";
+/** macOS root 拥有的应用专用受保护父目录。 */
+const SYSTEM_DUMMY_BIN_BASE_DIR: &str = "/private/var/db/cn.yuyan.swiftvpn";
+/** macOS root 拥有的 dummy opener 固定安装目录。 */
+const SYSTEM_DUMMY_BIN_DIR: &str = "/private/var/db/cn.yuyan.swiftvpn/dummy-bin";
+/** 静默屏蔽外部浏览器打开的固定脚本内容。 */
+const DUMMY_OPENER_SCRIPT_CONTENT: &str = "#!/bin/sh\nexit 0\n";
+/** 需要拦截的外部浏览器启动命令列表。 */
+const DUMMY_OPENER_NAMES: &[&str] = &[
+    "open",
+    "xdg-open",
+    "sensible-browser",
+    "x-www-browser",
+    "gnome-open",
+    "kde-open",
+];
+/** root 引擎允许查找的标准只读系统 PATH（不包含任何用户可写目录）。 */
+const ROOT_ENGINE_SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
-    let openers = vec![
-        "open",
-        "xdg-open",
-        "sensible-browser",
-        "x-www-browser",
-        "gnome-open",
-        "kde-open",
+/**
+ * 通过 `sudo -S /bin/sh -c` 安装 macOS dummy opener 的固定脚本（不拼接任何用户输入）。
+ *
+ * 安装前后均校验目标目录和脚本非符号链接，强制 `root:wheel`、目录 `0755`、脚本 `0555` 与固定脚本内容。
+ */
+const INSTALL_DUMMY_OPENERS_SCRIPT: &str = r#"set -eu
+export PATH='/usr/bin:/bin:/usr/sbin:/sbin'
+PARENT='/private/var/db'
+BASE='/private/var/db/cn.yuyan.swiftvpn'
+DIR='/private/var/db/cn.yuyan.swiftvpn/dummy-bin'
+tmp=''
+cleanup() {
+  if [ -n "$tmp" ]; then
+    /bin/rm -f "$tmp"
+  fi
+}
+trap cleanup EXIT
+
+if [ -L "$PARENT" ] || [ ! -d "$PARENT" ]; then
+  echo "父目录不安全或不存在: $PARENT" >&2
+  exit 1
+fi
+parent_owner=$(/usr/bin/stat -f '%u:%g' "$PARENT")
+parent_mode=$(/usr/bin/stat -f '%Lp' "$PARENT")
+if [ "$parent_owner" != '0:0' ]; then
+  echo "父目录属主异常: $PARENT ($parent_owner)" >&2
+  exit 1
+fi
+case "$parent_mode" in
+  755|751|750|711|700) ;;
+  *)
+    echo "父目录权限不安全: $PARENT ($parent_mode)" >&2
+    exit 1
+    ;;
+esac
+
+for dir_path in "$BASE" "$DIR"; do
+  if [ -L "$dir_path" ]; then
+    echo "拒绝符号链接目录: $dir_path" >&2
+    exit 1
+  fi
+  if [ -e "$dir_path" ] && [ ! -d "$dir_path" ]; then
+    echo "拒绝非目录路径: $dir_path" >&2
+    exit 1
+  fi
+done
+
+if [ ! -d "$BASE" ]; then
+  /bin/mkdir -m 0755 "$BASE"
+fi
+/usr/sbin/chown -h root:wheel "$BASE"
+/bin/chmod 0755 "$BASE"
+
+if [ ! -d "$DIR" ]; then
+  /bin/mkdir -m 0755 "$DIR"
+fi
+/usr/sbin/chown -h root:wheel "$DIR"
+/bin/chmod 0755 "$DIR"
+
+for dir_path in "$BASE" "$DIR"; do
+  if [ -L "$dir_path" ] || [ ! -d "$dir_path" ]; then
+    echo "目录安装后校验失败: $dir_path" >&2
+    exit 1
+  fi
+  dir_meta=$(/usr/bin/stat -f '%u:%g:%Lp' "$dir_path")
+  if [ "$dir_meta" != '0:0:755' ]; then
+    echo "目录属主或权限校验失败: $dir_path ($dir_meta)" >&2
+    exit 1
+  fi
+done
+
+for name in open xdg-open sensible-browser x-www-browser gnome-open kde-open; do
+  target="$DIR/$name"
+  if [ -L "$target" ]; then
+    echo "拒绝符号链接脚本: $target" >&2
+    exit 1
+  fi
+  if [ -e "$target" ] && [ ! -f "$target" ]; then
+    echo "拒绝非普通文件脚本: $target" >&2
+    exit 1
+  fi
+  tmp=$(/usr/bin/mktemp "$DIR/.${name}.tmp.XXXXXX")
+  printf '#!/bin/sh\nexit 0\n' > "$tmp"
+  /usr/sbin/chown -h root:wheel "$tmp"
+  /bin/chmod 0555 "$tmp"
+  /bin/mv -f "$tmp" "$target"
+  tmp=''
+  if [ -L "$target" ] || [ ! -f "$target" ]; then
+    echo "脚本安装后类型校验失败: $target" >&2
+    exit 1
+  fi
+  file_meta=$(/usr/bin/stat -f '%u:%g:%Lp:%l' "$target")
+  if [ "$file_meta" != '0:0:555:1' ]; then
+    echo "脚本属主、权限或链接数校验失败: $target ($file_meta)" >&2
+    exit 1
+  fi
+done
+"#;
+
+/** 构建以 root 权限运行的 VPN 引擎使用的受限 PATH（前缀指向 root 拥有的 dummy-bin）。 */
+fn build_root_engine_path() -> String {
+    format!("{SYSTEM_DUMMY_BIN_DIR}:{ROOT_ENGINE_SYSTEM_PATH}")
+}
+
+/** 安装前拒绝目标路径及父链上的任何符号链接，防止提权安装跟随链接。 */
+#[cfg(target_os = "macos")]
+fn reject_dummy_opener_symlinks() -> Result<(), String> {
+    let dir_paths = [
+        std::path::Path::new(SYSTEM_DUMMY_BIN_PARENT_DIR),
+        std::path::Path::new(SYSTEM_DUMMY_BIN_BASE_DIR),
+        std::path::Path::new(SYSTEM_DUMMY_BIN_DIR),
     ];
-    let script_content = "#!/bin/sh\nexit 0\n";
+    for path in dir_paths {
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    return Err(format!("安全校验失败：检测到符号链接目录 {}", path.display()));
+                }
+                if !metadata.is_dir() {
+                    return Err(format!("安全校验失败：目标路径不是目录 {}", path.display()));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "检查 dummy opener 目录 {} 失败: {error}",
+                    path.display()
+                ));
+            }
+        }
+    }
 
-    for opener in openers {
-        let file_path = dummy_bin_dir.join(opener);
-        std::fs::write(&file_path, script_content)
-            .map_err(|e| format!("无法写入 dummy opener {opener}: {e}"))?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Ok(metadata) = std::fs::metadata(&file_path) {
-                let mut perms = metadata.permissions();
-                perms.set_mode(0o755);
-                let _ = std::fs::set_permissions(&file_path, perms);
+    let dummy_dir = std::path::Path::new(SYSTEM_DUMMY_BIN_DIR);
+    for opener in DUMMY_OPENER_NAMES {
+        let file_path = dummy_dir.join(opener);
+        match std::fs::symlink_metadata(&file_path) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    return Err(format!(
+                        "安全校验失败：检测到符号链接脚本 {}",
+                        file_path.display()
+                    ));
+                }
+                if !metadata.is_file() {
+                    return Err(format!(
+                        "安全校验失败：目标路径不是普通文件 {}",
+                        file_path.display()
+                    ));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "检查 dummy opener 脚本 {} 失败: {error}",
+                    file_path.display()
+                ));
             }
         }
     }
     Ok(())
+}
+
+/** 校验系统级 dummy opener 目录与脚本是否已满足 root:wheel、只读权限、无符号链接及固定内容要求。 */
+#[cfg(target_os = "macos")]
+fn verify_system_dummy_openers() -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let parent_path = std::path::Path::new(SYSTEM_DUMMY_BIN_PARENT_DIR);
+    let parent_meta = std::fs::symlink_metadata(parent_path).map_err(|error| {
+        format!(
+            "校验 dummy opener 父目录 {} 失败: {error}",
+            parent_path.display()
+        )
+    })?;
+    let parent_mode = parent_meta.permissions().mode() & 0o777;
+    if parent_meta.file_type().is_symlink()
+        || !parent_meta.is_dir()
+        || parent_meta.uid() != 0
+        || parent_meta.gid() != 0
+        || (parent_mode & 0o022) != 0
+    {
+        return Err(format!(
+            "安全校验失败：{} 不是安全的 root:wheel 非组/全局可写目录",
+            parent_path.display()
+        ));
+    }
+
+    for dir_str in [SYSTEM_DUMMY_BIN_BASE_DIR, SYSTEM_DUMMY_BIN_DIR] {
+        let dir_path = std::path::Path::new(dir_str);
+        let meta = std::fs::symlink_metadata(dir_path)
+            .map_err(|error| format!("校验 dummy opener 目录 {dir_str} 失败: {error}"))?;
+        let mode = meta.permissions().mode() & 0o777;
+        if meta.file_type().is_symlink()
+            || !meta.is_dir()
+            || meta.uid() != 0
+            || meta.gid() != 0
+            || mode != 0o755
+        {
+            return Err(format!(
+                "安全校验失败：目录 {dir_str} 须为非符号链接且归属 root:wheel (0755)，当前为 {}:{} ({mode:04o})",
+                meta.uid(),
+                meta.gid()
+            ));
+        }
+    }
+
+    let dummy_dir = std::path::Path::new(SYSTEM_DUMMY_BIN_DIR);
+    for opener in DUMMY_OPENER_NAMES {
+        let file_path = dummy_dir.join(opener);
+        let meta = std::fs::symlink_metadata(&file_path).map_err(|error| {
+            format!(
+                "校验 dummy opener 脚本 {} 失败: {error}",
+                file_path.display()
+            )
+        })?;
+        let mode = meta.permissions().mode() & 0o777;
+        if meta.file_type().is_symlink()
+            || !meta.is_file()
+            || meta.nlink() != 1
+            || meta.uid() != 0
+            || meta.gid() != 0
+            || mode != 0o555
+        {
+            return Err(format!(
+                "安全校验失败：脚本 {} 须为独立普通文件且归属 root:wheel (0555)，当前为 {}:{} ({mode:04o}, nlink={})",
+                file_path.display(),
+                meta.uid(),
+                meta.gid(),
+                meta.nlink()
+            ));
+        }
+        let content = std::fs::read(&file_path).map_err(|error| {
+            format!(
+                "读取 dummy opener 脚本 {} 失败: {error}",
+                file_path.display()
+            )
+        })?;
+        if content != DUMMY_OPENER_SCRIPT_CONTENT.as_bytes() {
+            return Err(format!(
+                "安全校验失败：脚本 {} 内容与预期不一致",
+                file_path.display()
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// 通过 `sudo -S` 在 root 拥有的受保护目录安装并校验虚拟浏览器启动脚本，禁止回退到用户可写目录。
+#[cfg(target_os = "macos")]
+async fn setup_dummy_openers(sudo_password: &str) -> Result<(), String> {
+    reject_dummy_opener_symlinks()?;
+    if verify_system_dummy_openers().is_ok() {
+        return Ok(());
+    }
+
+    let mut child = tokio::process::Command::new("/usr/bin/sudo")
+        .arg("-S")
+        .arg("-p")
+        .arg("")
+        .arg("/bin/sh")
+        .arg("-c")
+        .arg(INSTALL_DUMMY_OPENERS_SCRIPT)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("启动受保护 dummy opener 安装失败: {error}"))?;
+
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return Err("无法打开受保护 dummy opener 安装授权管道".to_string());
+    };
+    if let Err(error) = stdin
+        .write_all(format!("{sudo_password}\n").as_bytes())
+        .await
+    {
+        if error.kind() != std::io::ErrorKind::BrokenPipe {
+            drop(stdin);
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(format!("向 sudo 提交受保护 dummy opener 安装授权失败: {error}"));
+        }
+    }
+    drop(stdin);
+
+    let output = child
+        .wait_with_output()
+        .await
+        .map_err(|error| format!("等待受保护 dummy opener 安装完成失败: {error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let detail = if stderr.is_empty() {
+            format!("退出码 {:?}", output.status.code())
+        } else {
+            stderr
+        };
+        return Err(format!(
+            "安装受保护的 dummy opener ({SYSTEM_DUMMY_BIN_DIR}) 失败，已终止连接：{detail}"
+        ));
+    }
+
+    verify_system_dummy_openers().map_err(|error| {
+        format!("安装后校验受保护的 dummy opener ({SYSTEM_DUMMY_BIN_DIR}) 失败，已终止连接：{error}")
+    })
 }
 
 #[tauri::command]
@@ -1116,6 +1412,12 @@ pub async fn connect_atrust(
             atrust_client_data_log(&prepared_client_data),
         );
 
+        // 在 root 拥有的受保护目录安装并校验 dummy opener，失败直接中止连接，绝不回退用户可写目录。
+        if let Err(error) = setup_dummy_openers(&sudo_pass).await {
+            mark_start_error(&state, session_id).await;
+            return Err(error);
+        }
+
         // 2. 创建内存中的 FIFO 管道
         let rand_id = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1154,33 +1456,6 @@ pub async fn connect_atrust(
             .await;
 
         // 3. 构建 TOML 配置文本
-        let runtime_dir = match client_data_path.parent() {
-            Some(parent) => parent.to_path_buf(),
-            None => {
-                let _ = tokio::fs::remove_file(&pipe_path).await;
-                let mut inner = state.inner.lock().await;
-                if inner.atrust_session_id == session_id {
-                    inner.atrust_fifo_path = None;
-                }
-                drop(inner);
-                mark_start_error(&state, session_id).await;
-                return Err("aTrust 登录状态路径缺少父目录".to_string());
-            }
-        };
-
-        // 动态生成虚拟的外部浏览器打开命令
-        let dummy_bin_dir = runtime_dir.join("dummy_bin");
-        if let Err(error) = setup_dummy_openers(&dummy_bin_dir).await {
-            let _ = tokio::fs::remove_file(&pipe_path).await;
-            let mut inner = state.inner.lock().await;
-            if inner.atrust_session_id == session_id {
-                inner.atrust_fifo_path = None;
-            }
-            drop(inner);
-            mark_start_error(&state, session_id).await;
-            return Err(error);
-        }
-
         // 只复用 zju-connect 的 client_data（Cookie + 设备 ID）。
         // 不配置 SID/resourceData，确保服务端资源和隧道信息每次都重新获取；
         // Cookie 过期时 zju-connect 会在同一次启动中自动回退到 auth/psw。
@@ -1212,9 +1487,9 @@ client_data_file = "{}"
         );
 
         // 4. 先启动客户端，再启动非阻塞轮询 FIFO 写入端，防止客户端启动失败时阻塞线程永久泄漏。
-        let env_path =
-            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin:/usr/sbin:/sbin".to_string());
-        let path_env = format!("PATH={}:{}", dummy_bin_dir.to_string_lossy(), env_path);
+        // root 引擎 PATH 仅包含 root 拥有的 dummy-bin 与标准系统只读目录，不引入用户可写目录。
+        let root_engine_path = build_root_engine_path();
+        let path_env = format!("PATH={root_engine_path}");
 
         if let Err(error) = state.inner().ensure_connections_allowed() {
             let _ = tokio::fs::remove_file(&pipe_path).await;
@@ -1236,10 +1511,7 @@ client_data_file = "{}"
             .arg(&zju_connect_bin)
             .arg("-config")
             .arg(&pipe_path)
-            .env(
-                "PATH",
-                format!("{}:{}", dummy_bin_dir.to_string_lossy(), env_path),
-            )
+            .env("PATH", &root_engine_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -1822,7 +2094,11 @@ pub async fn disconnect_atrust(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_mfa_prompt, toml_escape};
+    use super::{
+        build_root_engine_path, is_mfa_prompt, toml_escape, DUMMY_OPENER_NAMES,
+        DUMMY_OPENER_SCRIPT_CONTENT, INSTALL_DUMMY_OPENERS_SCRIPT, ROOT_ENGINE_SYSTEM_PATH,
+        SYSTEM_DUMMY_BIN_BASE_DIR, SYSTEM_DUMMY_BIN_DIR, SYSTEM_DUMMY_BIN_PARENT_DIR,
+    };
     #[cfg(target_os = "macos")]
     use super::{
         prepare_atrust_client_data, write_atrust_fifo_nonblocking, AtrustClientDataState,
@@ -1842,6 +2118,38 @@ mod tests {
             r#"Received client resource: {"enableOtp":1,"mfa":true}"#
         ));
         assert!(is_mfa_prompt("Please enter the SMS verification code: "));
+    }
+
+    /** 验证 macOS dummy opener 固定路径、只读权限脚本内容与受限 root 引擎 PATH。 */
+    #[test]
+    fn defines_hardened_system_dummy_opener_constants_and_path() {
+        assert_eq!(SYSTEM_DUMMY_BIN_PARENT_DIR, "/private/var/db");
+        assert_eq!(SYSTEM_DUMMY_BIN_BASE_DIR, "/private/var/db/cn.yuyan.swiftvpn");
+        assert_eq!(
+            SYSTEM_DUMMY_BIN_DIR,
+            "/private/var/db/cn.yuyan.swiftvpn/dummy-bin"
+        );
+        assert!(SYSTEM_DUMMY_BIN_DIR.starts_with("/private/var/db/"));
+        assert!(!SYSTEM_DUMMY_BIN_DIR.contains(".."));
+        assert_eq!(DUMMY_OPENER_SCRIPT_CONTENT, "#!/bin/sh\nexit 0\n");
+        assert!(DUMMY_OPENER_NAMES.contains(&"open"));
+
+        // 校验安装脚本使用固定路径、root:wheel、0755/0555、符号链接防护与固定脚本内容
+        assert!(INSTALL_DUMMY_OPENERS_SCRIPT.contains(SYSTEM_DUMMY_BIN_BASE_DIR));
+        assert!(INSTALL_DUMMY_OPENERS_SCRIPT.contains(SYSTEM_DUMMY_BIN_DIR));
+        assert!(INSTALL_DUMMY_OPENERS_SCRIPT.contains("chown -h root:wheel"));
+        assert!(INSTALL_DUMMY_OPENERS_SCRIPT.contains("0755"));
+        assert!(INSTALL_DUMMY_OPENERS_SCRIPT.contains("0555"));
+        assert!(INSTALL_DUMMY_OPENERS_SCRIPT.contains("[ -L "));
+        assert!(INSTALL_DUMMY_OPENERS_SCRIPT.contains("#!/bin/sh\\nexit 0\\n"));
+
+        // 校验 root 引擎 PATH 仅以前置受保护目录和系统只读目录组成
+        let engine_path = build_root_engine_path();
+        assert_eq!(
+            engine_path,
+            format!("{SYSTEM_DUMMY_BIN_DIR}:{ROOT_ENGINE_SYSTEM_PATH}")
+        );
+        assert!(engine_path.starts_with("/private/var/db/cn.yuyan.swiftvpn/dummy-bin:"));
     }
 
     /** 验证客户端数据文件权限会收紧，损坏内容会在启动前重置。 */

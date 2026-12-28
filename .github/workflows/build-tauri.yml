@@ -14,7 +14,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 permissions:
   contents: write
@@ -302,7 +302,7 @@ jobs:
         run: node scripts/apply-version.js ${{ needs.prep-version.outputs.version }}
 
       - name: Install Frontend Dependencies
-        run: pnpm install --no-frozen-lockfile
+        run: pnpm install --frozen-lockfile
         env:
           GITHUB_TOKEN: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
 
@@ -559,7 +559,7 @@ jobs:
 
   release:
     needs: [prep-version, build, windows-engine-feasibility]
-    if: github.ref == 'refs/heads/main' || github.ref_type == 'tag'
+    if: github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository

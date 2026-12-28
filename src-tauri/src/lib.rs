@@ -185,14 +185,69 @@ fn show_main_window(app: tauri::AppHandle) {
     tray::show_main_window(&app);
 }
 
+/**
+ * 校验允许在系统文件管理器中定位的路径。
+ *
+ * 仅允许已存在的绝对路径，且经 `canonicalize` 解析符号链接和 `..` 后必须位于允许的目录之下。
+ */
+fn validate_reveal_path(
+    raw_path: &str,
+    allowed_roots: &[std::path::PathBuf],
+) -> Result<std::path::PathBuf, String> {
+    if raw_path.is_empty() {
+        return Err("目标路径不能为空".to_string());
+    }
+    let input_path = std::path::Path::new(raw_path);
+    if !input_path.is_absolute() {
+        return Err("仅允许定位绝对路径".to_string());
+    }
+    if !input_path.exists() {
+        return Err("目标路径不存在".to_string());
+    }
+    let canonical_target = std::fs::canonicalize(input_path)
+        .map_err(|error| format!("解析目标路径失败: {error}"))?;
+
+    let is_allowed = allowed_roots.iter().any(|root| {
+        std::fs::canonicalize(root)
+            .map(|canonical_root| canonical_target.starts_with(&canonical_root))
+            .unwrap_or(false)
+    });
+    if !is_allowed {
+        return Err("拒绝定位应用允许目录之外的路径".to_string());
+    }
+
+    Ok(canonical_target)
+}
+
+/** 收集文件管理器定位命令允许访问的受限根目录列表。 */
+fn allowed_reveal_roots(app_handle: &tauri::AppHandle) -> Vec<std::path::PathBuf> {
+    let mut roots = Vec::with_capacity(4);
+    if let Ok(dir) = app_handle.path().app_config_dir() {
+        roots.push(dir);
+    }
+    if let Ok(dir) = app_handle.path().app_data_dir() {
+        roots.push(dir);
+    }
+    if let Ok(dir) = app_handle.path().app_log_dir() {
+        roots.push(dir);
+    }
+    roots.push(std::env::temp_dir());
+    roots
+}
+
 #[tauri::command]
-fn reveal_in_file_manager(path: String) -> Result<(), String> {
-    println!("🔍 正在打开文件管理器定位文件: {}", path);
+fn reveal_in_file_manager(app_handle: tauri::AppHandle, path: String) -> Result<(), String> {
+    let allowed_roots = allowed_reveal_roots(&app_handle);
+    let canonical_path = validate_reveal_path(&path, &allowed_roots)?;
+    println!("🔍 正在打开文件管理器定位文件: {}", canonical_path.display());
+
     #[cfg(target_os = "windows")]
     {
+        let display_path = canonical_path.to_string_lossy();
+        let explorer_path = display_path.strip_prefix(r"\\?\").unwrap_or(&display_path);
         Command::new("explorer.exe")
             .arg("/select,")
-            .arg(&path)
+            .arg(explorer_path)
             .spawn()
             .map(|_| ())
             .map_err(|e| e.to_string())
@@ -200,9 +255,9 @@ fn reveal_in_file_manager(path: String) -> Result<(), String> {
 
     #[cfg(target_os = "macos")]
     {
-        Command::new("open")
+        Command::new("/usr/bin/open")
             .arg("-R")
-            .arg(&path)
+            .arg(&canonical_path)
             .spawn()
             .map(|_| ())
             .map_err(|e| e.to_string())
@@ -210,7 +265,7 @@ fn reveal_in_file_manager(path: String) -> Result<(), String> {
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        if let Some(parent) = std::path::Path::new(&path).parent() {
+        if let Some(parent) = canonical_path.parent() {
             Command::new("xdg-open")
                 .arg(parent)
                 .spawn()
@@ -410,4 +465,70 @@ pub fn run() {
             }
             _ => {}
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_reveal_path;
+
+    /** 验证文件管理器定位仅放行允许目录内已存在的绝对路径，并拦截遍历、前缀混淆与外部符号链接。 */
+    #[test]
+    fn validates_reveal_in_file_manager_paths() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let base_dir = std::env::temp_dir().join(format!(
+            "yuyan-reveal-path-test-{}-{nonce}",
+            std::process::id()
+        ));
+        let allowed_dir = base_dir.join("allowed");
+        let sibling_prefix_dir = base_dir.join("allowed-evil");
+        let nested_dir = allowed_dir.join("logs");
+        std::fs::create_dir_all(&nested_dir).expect("应创建允许子目录");
+        std::fs::create_dir_all(&sibling_prefix_dir).expect("应创建外部目录");
+
+        let allowed_file = nested_dir.join("vpn.log");
+        let outside_file = sibling_prefix_dir.join("secret.txt");
+        std::fs::write(&allowed_file, "ok").expect("应创建允许目录内文件");
+        std::fs::write(&outside_file, "secret").expect("应创建外部目录内文件");
+
+        let roots = vec![allowed_dir.clone(), base_dir.join("nonexistent-root")];
+
+        // 1. 允许目录内的已有文件与目录通过并返回规范路径
+        let validated_file = validate_reveal_path(&allowed_file.to_string_lossy(), &roots)
+            .expect("允许目录内的已有文件应通过");
+        assert_eq!(
+            validated_file,
+            std::fs::canonicalize(&allowed_file).expect("应规范化允许文件")
+        );
+        assert!(validate_reveal_path(&nested_dir.to_string_lossy(), &roots).is_ok());
+
+        // 2. 拒绝空路径、相对路径与不存在路径
+        assert!(validate_reveal_path("", &roots).is_err());
+        assert!(validate_reveal_path("Cargo.toml", &roots).is_err());
+        assert!(
+            validate_reveal_path(&allowed_dir.join("missing.log").to_string_lossy(), &roots)
+                .is_err()
+        );
+
+        // 3. 拒绝外部目录（含共享字符串前缀的兄弟目录）与 `..` 目录遍历
+        assert!(validate_reveal_path(&outside_file.to_string_lossy(), &roots).is_err());
+        let traversal_path = allowed_dir
+            .join("..")
+            .join("allowed-evil")
+            .join("secret.txt");
+        assert!(validate_reveal_path(&traversal_path.to_string_lossy(), &roots).is_err());
+
+        // 4. Unix 上拒绝指向允许目录外部的符号链接
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let escape_link = allowed_dir.join("escape-link.txt");
+            symlink(&outside_file, &escape_link).expect("应创建外部符号链接");
+            assert!(validate_reveal_path(&escape_link.to_string_lossy(), &roots).is_err());
+        }
+
+        std::fs::remove_dir_all(&base_dir).expect("应清理测试目录");
+    }
 }
