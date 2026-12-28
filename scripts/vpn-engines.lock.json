@@ -44,7 +44,8 @@
       "arm64Sha256": "a8c9825a33d96e77537783dbd80151b8795202b3e1bb2d4b5b3078d8f958b1c0",
       "x64Sha256": "431c90d0638c7198602345f7ff1b68ef11f1a9acda4d3ce513e6e23e47794b47",
       "license": "AGPL-3.0",
-      "policy": "source-recovery-required"
+      "policy": "source-recovery-required",
+      "notes": "已知线索：推测基于 Cuistiano/zju-connect 提交 fcbb843250cafb12a99f0cb8cc3978aff4b5aaca 加 macOS Quick SOCKS5 补丁构建；尚未从源码重建并比对上述 SHA-256，当前不可声称可复现构建。详见 src-tauri/binaries/README.md。"
     }
   },
   "windows": {

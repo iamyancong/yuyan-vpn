@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -840,6 +840,160 @@ fn default_settings() -> AppVpnSettings {
     }
 }
 
+/** 用于生成同目录原子写临时文件名的递增序号。 */
+static CONFIG_TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/** 生成用于持久化到磁盘的配置副本：未勾选保存密码的通道将密码置为 None。 */
+fn settings_for_disk(settings: &AppVpnSettings) -> AppVpnSettings {
+    let mut persisted = settings.clone();
+    if !persisted.fortinet.save_password {
+        persisted.fortinet.password = None;
+    }
+    if !persisted.atrust.save_password {
+        persisted.atrust.password = None;
+    }
+    persisted
+}
+
+/** 校验配置文件目标路径：拒绝符号链接与非普通文件，防止写入时跟随恶意链接。 */
+fn ensure_vpn_config_write_target(path: &std::path::Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err("VPN 配置文件路径是符号链接，已拒绝写入".to_string());
+            }
+            if !metadata.is_file() {
+                return Err("VPN 配置文件路径不是普通文件，已拒绝写入".to_string());
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("检查 VPN 配置文件状态失败: {error}")),
+    }
+}
+
+/**
+ * 原子写入 `vpn_config.json`：先以 0600 权限创建同目录临时文件并刷盘，再 rename 替换目标。
+ *
+ * 目标路径为符号链接时直接拒绝，避免跟随链接覆写任意文件；Unix 上在 rename 后复核 0600 权限。
+ */
+fn write_vpn_config_file(path: &std::path::Path, content: &str) -> Result<(), String> {
+    use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| "VPN 配置文件路径缺少父目录".to_string())?;
+    std::fs::create_dir_all(parent)
+        .map_err(|error| format!("创建 VPN 配置目录失败: {error}"))?;
+    ensure_vpn_config_write_target(path)?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("vpn_config.json");
+    let pid = std::process::id();
+    let (temp_path, mut temp_file) = loop {
+        let seq = CONFIG_TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let candidate = parent.join(format!(".{file_name}.tmp.{pid}.{nonce}.{seq}"));
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        match options.open(&candidate) {
+            Ok(file) => break (candidate, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("创建 VPN 临时配置文件失败: {error}")),
+        }
+    };
+
+    let write_result = (|| -> Result<(), String> {
+        #[cfg(unix)]
+        temp_file
+            .set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|error| format!("设置 VPN 临时配置文件权限失败: {error}"))?;
+        temp_file
+            .write_all(content.as_bytes())
+            .map_err(|error| format!("写入 VPN 临时配置文件失败: {error}"))?;
+        temp_file
+            .sync_all()
+            .map_err(|error| format!("刷盘 VPN 临时配置文件失败: {error}"))?;
+        Ok(())
+    })();
+    drop(temp_file);
+
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(error);
+    }
+
+    if let Err(error) = std::fs::rename(&temp_path, path) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(format!("原子替换配置文件失败: {error}"));
+    }
+
+    #[cfg(unix)]
+    {
+        let metadata = std::fs::symlink_metadata(path)
+            .map_err(|error| format!("校验配置文件权限失败: {error}"))?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err("写入后的 VPN 配置文件类型异常".to_string());
+        }
+        if (metadata.permissions().mode() & 0o777) != 0o600 {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|error| format!("收紧配置文件权限失败: {error}"))?;
+            let verified = std::fs::symlink_metadata(path)
+                .map_err(|error| format!("复核配置文件权限失败: {error}"))?;
+            if (verified.permissions().mode() & 0o777) != 0o600 {
+                return Err("无法确认 VPN 配置文件权限为 0600".to_string());
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/** 读取已有配置时，在 Unix 上将宽于 0600 的普通文件收紧为 0600（失败仅记日志，不影响读取）。 */
+fn tighten_config_permissions_on_read(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_file() {
+                    return;
+                }
+                let mode = metadata.permissions().mode() & 0o7777;
+                if (mode & !0o600) != 0 {
+                    if let Err(error) =
+                        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                    {
+                        eprintln!(
+                            "[VPN] 收紧已有配置文件权限为 0600 失败 ({}): {error}",
+                            path.display()
+                        );
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!(
+                    "[VPN] 检查已有配置文件权限失败 ({}): {error}",
+                    path.display()
+                );
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
 #[tauri::command]
 pub async fn save_vpn_config(
     app_handle: AppHandle,
@@ -848,15 +1002,13 @@ pub async fn save_vpn_config(
 ) -> Result<(), String> {
     let _config_guard = state.config_operation_lock.lock().await;
     let path = get_config_path(&app_handle);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("创建 VPN 配置目录失败: {error}"))?;
-    }
+    ensure_vpn_config_write_target(&path)?;
     let normalized_settings = normalize_settings(settings)?;
     let previous_settings = std::fs::read_to_string(&path)
         .ok()
         .and_then(|content| serde_json::from_str::<AppVpnSettings>(&content).ok())
         .and_then(|settings| normalize_settings(settings).ok());
+    // 必须基于用户本次提交的真实密码判断是否变更凭据，避免因 save_password=false 抹除磁盘密码导致误清登录态。
     let should_invalidate_atrust_login = previous_settings
         .as_ref()
         .map(|previous| {
@@ -880,9 +1032,10 @@ pub async fn save_vpn_config(
         invalidate_atrust_login_state(&app_handle)?;
     }
 
-    let json_str = serde_json::to_string_pretty(&normalized_settings)
+    let persisted_settings = settings_for_disk(&normalized_settings);
+    let json_str = serde_json::to_string_pretty(&persisted_settings)
         .map_err(|e| format!("序列化配置失败: {e}"))?;
-    std::fs::write(&path, json_str).map_err(|e| format!("写入配置文件失败: {e}"))?;
+    write_vpn_config_file(&path, &json_str)?;
     if should_invalidate_atrust_login {
         emit_vpn_log(
             &app_handle,
@@ -899,6 +1052,7 @@ pub async fn load_vpn_config(app_handle: AppHandle) -> Result<AppVpnSettings, St
     if !path.exists() {
         return Ok(default_settings());
     }
+    tighten_config_permissions_on_read(&path);
     let json_str = std::fs::read_to_string(&path).map_err(|e| format!("读取配置文件失败: {e}"))?;
     let settings: AppVpnSettings =
         serde_json::from_str(&json_str).map_err(|e| format!("解析配置文件失败: {e}"))?;
@@ -1018,6 +1172,16 @@ pub struct VpnAuthPayload {
     pub prompt: String,
 }
 
+/** 判断提交 MFA 后是否应将取出的 stdin 句柄放回当前 aTrust 会话。 */
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn should_restore_mfa_stdin(
+    current_session_id: u64,
+    submitted_session_id: u64,
+    stdin_slot_is_empty: bool,
+) -> bool {
+    current_session_id == submitted_session_id && stdin_slot_is_empty
+}
+
 #[tauri::command]
 pub async fn submit_vpn_mfa(
     app_handle: AppHandle,
@@ -1058,8 +1222,12 @@ pub async fn submit_vpn_mfa(
             let mut inner = state.inner.lock().await;
             match write_result {
                 Ok(Ok(())) => {
-                    if inner.atrust_session_id == session_id {
-                        // 写完后将其放回（若会话已切换则直接丢弃旧 stdin 句柄）
+                    if should_restore_mfa_stdin(
+                        inner.atrust_session_id,
+                        session_id,
+                        inner.atrust_stdin.is_none(),
+                    ) {
+                        // 写完后将其放回（若会话已切换或已有新句柄则直接丢弃旧 stdin 句柄）
                         inner.atrust_stdin = Some(stdin);
                     }
                     if inner.atrust_session_id == session_id
@@ -1073,12 +1241,23 @@ pub async fn submit_vpn_mfa(
                     }
                 }
                 Ok(Err(error)) => {
-                    if inner.atrust_session_id == session_id {
+                    if should_restore_mfa_stdin(
+                        inner.atrust_session_id,
+                        session_id,
+                        inner.atrust_stdin.is_none(),
+                    ) {
                         inner.atrust_stdin = Some(stdin);
                     }
                     return Err(format!("写入二次验证码失败: {error}"));
                 }
                 Err(_) => {
+                    if should_restore_mfa_stdin(
+                        inner.atrust_session_id,
+                        session_id,
+                        inner.atrust_stdin.is_none(),
+                    ) {
+                        inner.atrust_stdin = Some(stdin);
+                    }
                     return Err("写入二次验证码超时：登录进程未响应输入".to_string());
                 }
             }
@@ -1112,8 +1291,10 @@ mod tests {
     use super::{
         atrust_login_identity_changed, classify_atrust_client_data, extract_atrust_server_error,
         is_atrust_captcha_error, is_atrust_credential_error, migrate_packaged_endpoint,
-        normalize_fortinet_routes, normalize_ipv4_cidr, should_report_atrust_server_error,
-        validate_vpn_connection_config, AtrustClientDataState, VpnConfig,
+        normalize_fortinet_routes, normalize_ipv4_cidr, settings_for_disk,
+        should_report_atrust_server_error, should_restore_mfa_stdin,
+        tighten_config_permissions_on_read, validate_vpn_connection_config, write_vpn_config_file,
+        AppVpnSettings, AtrustClientDataState, VpnConfig,
     };
 
     /** 创建用于登录态归属测试的最小 aTrust 配置。 */
@@ -1374,5 +1555,145 @@ mod tests {
         if let Some(expected_username) = option_env!("VITE_DEFAULT_ATRUST_USERNAME") {
             assert_eq!(super::packaged_atrust_username(), expected_username);
         }
+    }
+
+    /** 验证仅当会话未变且 stdin 槽位为空时才放回 MFA stdin 句柄。 */
+    #[test]
+    fn restores_mfa_stdin_only_when_session_matches_and_slot_empty() {
+        assert!(should_restore_mfa_stdin(42, 42, true));
+        assert!(!should_restore_mfa_stdin(42, 42, false));
+        assert!(!should_restore_mfa_stdin(43, 42, true));
+        assert!(!should_restore_mfa_stdin(43, 42, false));
+        assert!(!should_restore_mfa_stdin(0, u64::MAX, true));
+    }
+
+    /** 验证磁盘持久化副本按 save_password 抹除对应通道密码，且不影响原始凭据比对。 */
+    #[test]
+    fn scrubs_passwords_for_disk_according_to_save_password() {
+        let mut settings = AppVpnSettings {
+            fortinet: VpnConfig {
+                enabled: true,
+                host: "forti.example.edu".to_string(),
+                port: 443,
+                username: "bj-user".to_string(),
+                password: Some("bj-secret".to_string()),
+                save_password: true,
+                custom_routes: vec!["192.168.100.0/24".to_string()],
+            },
+            atrust: atrust_config("cs-user", "cs-secret"),
+        };
+
+        // 1. 两侧均保存密码时保持不变
+        let both_saved = settings_for_disk(&settings);
+        assert_eq!(both_saved.fortinet.password.as_deref(), Some("bj-secret"));
+        assert_eq!(both_saved.atrust.password.as_deref(), Some("cs-secret"));
+
+        // 2. 仅 aTrust 关闭保存密码：磁盘副本抹掉 aTrust 密码，但原始提交副本仍保留真实密码用于凭据变化判断
+        let previous_atrust = settings.atrust.clone();
+        settings.atrust.save_password = false;
+        let atrust_scrubbed = settings_for_disk(&settings);
+        assert_eq!(
+            atrust_scrubbed.fortinet.password.as_deref(),
+            Some("bj-secret")
+        );
+        assert_eq!(atrust_scrubbed.atrust.password, None);
+        assert!(!atrust_login_identity_changed(
+            &previous_atrust,
+            &settings.atrust
+        ));
+
+        // 3. 仅 Fortinet 关闭保存密码
+        settings.fortinet.save_password = false;
+        settings.atrust.save_password = true;
+        let fortinet_scrubbed = settings_for_disk(&settings);
+        assert_eq!(fortinet_scrubbed.fortinet.password, None);
+        assert_eq!(
+            fortinet_scrubbed.atrust.password.as_deref(),
+            Some("cs-secret")
+        );
+
+        // 4. 两侧均关闭保存密码
+        settings.atrust.save_password = false;
+        let both_scrubbed = settings_for_disk(&settings);
+        assert_eq!(both_scrubbed.fortinet.password, None);
+        assert_eq!(both_scrubbed.atrust.password, None);
+    }
+
+    /** 验证 Unix 上配置文件原子写入强制 0600、拒绝符号链接，且读取时会收紧过宽权限。 */
+    #[cfg(unix)]
+    #[test]
+    fn secures_vpn_config_file_permissions_and_rejects_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let test_dir = std::env::temp_dir().join(format!(
+            "yuyan-vpn-config-perm-test-{}-{nonce}",
+            std::process::id()
+        ));
+        let config_path = test_dir.join("vpn_config.json");
+
+        // 1. 首次原子写入创建 0600 文件
+        write_vpn_config_file(&config_path, "{\"step\":1}").expect("应成功写入配置文件");
+        assert_eq!(
+            std::fs::metadata(&config_path)
+                .expect("应读取元数据")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).expect("应读取内容"),
+            "{\"step\":1}"
+        );
+
+        // 2. 放宽权限后，读取前收紧逻辑将其恢复为 0600
+        std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o644))
+            .expect("应可修改测试文件权限");
+        tighten_config_permissions_on_read(&config_path);
+        assert_eq!(
+            std::fs::metadata(&config_path)
+                .expect("应读取收紧后元数据")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        // 3. 再次原子覆盖后仍为 0600 且无残留临时文件
+        write_vpn_config_file(&config_path, "{\"step\":2}").expect("应成功覆盖配置文件");
+        assert_eq!(
+            std::fs::read_to_string(&config_path).expect("应读取新内容"),
+            "{\"step\":2}"
+        );
+        assert_eq!(
+            std::fs::metadata(&config_path)
+                .expect("应读取覆盖后元数据")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        let entries: Vec<_> = std::fs::read_dir(&test_dir)
+            .expect("应列出测试目录")
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(entries.len(), 1);
+
+        // 4. 目标为符号链接时拒绝写入且不修改链接目标
+        let victim_path = test_dir.join("victim.json");
+        std::fs::write(&victim_path, "untouched").expect("应创建目标文件");
+        let symlink_path = test_dir.join("symlink_config.json");
+        symlink(&victim_path, &symlink_path).expect("应创建符号链接");
+        assert!(write_vpn_config_file(&symlink_path, "{\"hijack\":true}").is_err());
+        assert_eq!(
+            std::fs::read_to_string(&victim_path).expect("应读取原文件"),
+            "untouched"
+        );
+
+        std::fs::remove_dir_all(&test_dir).expect("应清理测试目录");
     }
 }

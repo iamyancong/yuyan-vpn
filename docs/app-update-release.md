@@ -23,9 +23,15 @@
 
 本地 `.env.local` 已被 `*.local` 忽略规则排除，不应提交。本机 Tauri 构建会读取其中同名的 `VITE_DEFAULT_*` 与可选 `VITE_UPDATER_MIRROR_URLS` 参数；GitHub Actions 无法读取开发机文件，正式 CI 必须配置上述 Actions secrets。缺失 VPN 必填参数或网关仍为 `example.com` 时，workflow 会在打包前终止，避免发布无效安装包。
 
+## CI 检查与发布触发
+
+- **Pull Request 检查**：所有针对任意分支的 PR 会运行轻量级工作流 `.github/workflows/pr-checks.yml`（仅授予 `contents: read` 权限、不使用任何 secret、不构建安装包也不发布），执行 `pnpm install --frozen-lockfile`、`pnpm typecheck`、发布脚本单元测试、`cargo test --manifest-path src-tauri/Cargo.toml --lib` 与 `cargo clippy --manifest-path src-tauri/Cargo.toml --lib --all-targets`；Rust 测试与 clippy 同时在 Linux 和 macOS（macos-15）上运行，以覆盖 macOS 专用代码。
+- **分支推送构建**：推送到 `main` 及已配置的功能分支会触发 `.github/workflows/build-tauri.yml` 完成三平台安装包与更新产物构建和校验，但**不会创建 GitHub Release**。
+- **正式发布触发**：仅当推送 `v*` 标签（例如 `v1.0.30`）时，`build-tauri.yml` 的 `release` job 才会使用当前仓库自动提供的 `GITHUB_TOKEN` 创建正式 GitHub Release 并对外发布更新。
+
 ## 发布产物
 
-main 分支构建成功后，workflow 使用当前仓库自动提供的 `GITHUB_TOKEN` 创建 Release，并发布：
+推送 `v*` tag 并完成三平台构建校验后，workflow 使用当前仓库自动提供的 `GITHUB_TOKEN` 创建正式 Release，并发布：
 
 - `*.dmg` / `*-setup.exe`：用户首次安装或手工恢复使用。
 - `yuyan-vpn_<version>_darwin-aarch64.app.tar.gz` 与 `.sig`。
@@ -33,7 +39,7 @@ main 分支构建成功后，workflow 使用当前仓库自动提供的 `GITHUB_
 - `yuyan-vpn_<version>_windows-x86_64-setup.exe` 与 `.sig`。
 - `latest.json`：包含版本号、自动汇总自上一 tag 的真实更新日志 `notes`、发布时间、三平台下载地址和内嵌签名。
 
-功能分支仍可生成 prerelease；只有 main 的 stable Release 会被 `releases/latest/download/latest.json` 返回。
+只有通过 `v*` tag 创建的正式 Release 会被 `releases/latest/download/latest.json` 返回；`push main` 与功能分支仅产出构建校验 Artifact，不对外发布 Release。
 
 ## 客户端流程
 

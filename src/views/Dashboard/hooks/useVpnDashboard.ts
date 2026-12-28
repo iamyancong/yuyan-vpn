@@ -11,6 +11,7 @@ import {
   type VpnAuthEventPayload,
   type VpnCaptchaEventPayload,
 } from '@/hooks/useTrayIntegration';
+import { isAllowedCaptchaUrl } from '@/utils/captchaUrl';
 import { detectPlatform } from '@/utils/platformDetect';
 import { type VpnStats, VPN_TYPES } from '../constant';
 
@@ -387,7 +388,7 @@ export function useVpnDashboard() {
   /** 展示由 App 根级监听器转发的 aTrust 图形验证码。 */
   const handleForwardedCaptcha = (event: Event) => {
     const payload = (event as CustomEvent<VpnCaptchaEventPayload>).detail;
-    if (payload?.vpnType !== 'Atrust' || !payload.url) return;
+    if (payload?.vpnType !== 'Atrust' || !payload.url || !isAllowedCaptchaUrl(payload.url)) return;
     captchaUrl.value = payload.url;
     captchaVisible.value = true;
   };
